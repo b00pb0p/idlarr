@@ -89,7 +89,7 @@ def test_legend_reports_the_tracker_total(page, cfg):
     """The total moved off the status line into the first legend cell. It is
     the one number there that is not a state, so it is easy to drop when the
     strip is regenerated."""
-    tot = re.search(r'<div class="tot"><b>(\d+)</b><span>([^<]+)</span>', page)
+    tot = re.search(r'<div class="tot"[^>]*><b>(\d+)</b><span>([^<]+)</span>', page)
     assert tot, "no total cell in the legend"
     assert tot.group(1) == "7", tot.group(1)
     assert tot.group(2) == "trackers"
@@ -1057,3 +1057,35 @@ def test_every_icon_tooltip_can_actually_be_hovered(client, cfg):
             f".{cls} holds a title its own svg swallows: the hover never "
             f"reaches the element with the text. Give `.{cls} svg` "
             f"pointer-events:none.")
+
+
+def test_no_phone_override_sits_above_the_rule_it_overrides(page):
+    """A rule inside @media(max-width:...) and its base rule have the SAME
+    specificity, so the one later in the source wins. The page has two phone
+    blocks, the first of them well above half the base rules, and an override
+    put there loses silently: the search box stayed 190px wide on a phone
+    because its phone width was written above its base width. Sweeps every
+    selector rather than naming that one."""
+    css = re.search(r"<style>(.*?)</style>", page, re.S).group(1)
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+    base, media, stack = {}, [], []
+    for m in re.finditer(r"([^{}]*)\{|\}", css):
+        if m.group(0) == "}":
+            if stack:
+                stack.pop()
+            continue
+        sel = m.group(1).strip()
+        if sel.startswith("@"):
+            stack.append("media")
+            continue
+        inmedia = "media" in stack
+        for s in sel.split(","):
+            s = " ".join(s.split())
+            if s:
+                (media.append((s, m.start())) if inmedia
+                 else base.setdefault(s, []).append(m.start()))
+        stack.append("rule")
+    assert media, "parsed no @media rules at all; the sweep is not running"
+    assert ".find input" in base, "parsed no base rules for the search box"
+    bad = sorted({s for s, at in media if s in base and max(base[s]) > at})
+    assert not bad, f"phone overrides written above their base rule: {bad}"

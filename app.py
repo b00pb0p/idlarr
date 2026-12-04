@@ -3701,7 +3701,7 @@ async def test_notify(request: Request,
 PAGE = """<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Idlarr - Account Activity Monitor</title>
+<title>__TITLE__</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700;12..96,800&family=Martian+Mono:wght@400;500;600;700&family=Familjen+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -3773,6 +3773,14 @@ PAGE = """<!doctype html>
      under EXPIRED reads as an alarm; dimmed, color only appears where
      something actually is in that state. */
   .legend .zero{opacity:.34}
+  /* Filter handles. A selected cell carries its state color as an underline;
+     the rest step back, which is the same dimming a zero cell gets, so "not
+     shown right now" and "nothing here" read alike. */
+  .legend [data-f]{cursor:pointer;transition:background .15s,opacity .15s}
+  .legend [data-f]:hover{background:var(--drawer)}
+  .legend [data-f]:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+  .legend.filtered [data-f]:not(.on):not(.tot){opacity:.45}
+  .legend .on{background:var(--drawer);box-shadow:inset 0 -2px 0 var(--c)}
   .legend b{display:block;font-family:var(--mono);font-size:22px;font-weight:700;
     color:var(--c);line-height:1;font-variant-numeric:tabular-nums}
   /* Labels take the body face; Martian Mono keeps the numerals. Its slab
@@ -3852,6 +3860,13 @@ PAGE = """<!doctype html>
   td.nm .muted svg{display:block;pointer-events:none}
   /* Rows open their drawer from the keyboard too, so focus has to be visible. */
   tr.row:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  /* !important because tr.row is display:grid, which a plain display:none
+     loses to on specificity. */
+  tr.row.off{display:none!important}
+  .nomatch{display:none;padding:26px 0 4px;text-align:center;color:var(--dim);
+    font-family:var(--body);font-size:13px}
+  .nomatch.show{display:block}
+  .nomatch .lk{margin-left:8px}
   /* Stacked, not inline: the badge beside the software read as a second word
      of it, and a long software name pushed the badge out of the column. */
   td.nm .m2{display:flex;flex-direction:column;align-items:flex-start;gap:4px;
@@ -4092,6 +4107,11 @@ PAGE = """<!doctype html>
   .modal .rowb button:disabled{opacity:.4;cursor:default}
 
   .hbtn{display:flex;gap:9px;align-items:center}
+  .find input{box-sizing:border-box;width:190px;height:38px;padding:0 12px;
+    background:var(--head);border:1px solid var(--line2);border-radius:8px;
+    color:var(--fg);font-family:var(--body);font-size:13px;transition:border-color .15s}
+  .find input::placeholder{color:var(--dim)}
+  .find input:focus{outline:none;border-color:var(--sig)}
   /* Creating a tracker is a list action, so it rides the header next to the
      list — not two clicks deep under the cog. Filled, because it is the one
      thing a new install has to do. */
@@ -4291,12 +4311,19 @@ PAGE = """<!doctype html>
     .improt button{margin-left:0}
     .banner .sp{margin-left:0;width:100%}
     .addbtn{height:34px;padding:0 12px;font-size:9px}
+    /* Here, not in the first phone block: that one sits ABOVE the base
+       .find rule in the source, and at equal specificity the later rule
+       wins, so the box stayed 190px wide on a phone. */
+    .find{order:9;flex:1 1 100%}
+    .find input{width:100%;height:34px}
     .gear{width:34px;height:34px;font-size:15px}
   }
 </style></head><body><div class="wrap">
 
 <div class="bar"><h1>idl<b>a</b>rr</h1>
   <div class="pulse" id="pulse"></div>
+  <div class="find"><input id="q" type="search" placeholder="Find a tracker" aria-label="find a tracker"
+    autocomplete="off" spellcheck="false" title="Press / to jump here"></div>
   <div class="msort"><select id="msf" aria-label="sort by">
     <option value="st">state</option><option value="nm">tracker</option>
     <option value="left">left</option><option value="el">elapsed</option>
@@ -4312,11 +4339,14 @@ __BANNER__
 <th data-k="left" data-t="n">left</th>
 <th data-k="el" data-t="n" class="mid">elapsed</th></tr></thead>
 <tbody>__ROWS__</tbody></table>
+<div class="nomatch" id="nomatch">No trackers match. <button class="lk" id="qclear">Show all</button></div>
 
 <div class="foot">
   <div class="fr"><em>Click a row</em>for controls, the alert schedule and auth history</div>
   <div class="fr"><em>Click a name</em>to open that tracker in a new tab</div>
   <div class="fr"><em>Click a heading</em>to sort by it</div>
+  <div class="fr"><em>Click a count</em>to show only that state, again or the total to show all</div>
+  <div class="fr"><em>/</em>jumps to the search box, Esc clears it</div>
   <div class="fr"><em>&#9998;</em>last auth was marked by hand, not observed by the userscript</div>
   <div class="fr"><em>Countdowns</em>run on <b>auth</b> events only &mdash; a visit while logged
     out does not reset one. No request is ever made to a tracker.</div>
@@ -4455,6 +4485,7 @@ __SHEET__
    const mark=nm.querySelector('.note');
    if(mark)mark.title=d.notes||'';
    tr.classList.remove('flash');void tr.offsetWidth;tr.classList.add('flash');
+   retitle([...tb.querySelectorAll('tr.row')].map(r=>JSON.parse(r.dataset.row)));
  }
 
  function drawer(tr){
@@ -4717,6 +4748,63 @@ __SHEET__
        location.reload();
      }).catch(e=>msg(e.message,'bad'));});
  }
+
+ // ---- tab title --------------------------------------------------------
+ // "(3) Idlarr" in the tab, so a pinned tab says whether anything needs you
+ // without being opened. Same rule as the server's _attention(): alerting and
+ // not muted. The base text is read from the title the server rendered, so
+ // the name exists in one place. The page never reloads by itself, so the
+ // count is refetched every ten minutes; a failed fetch (signed out, server
+ // restarting) just leaves the last count up.
+ const BASE_TITLE=document.title.replace(/^\\(\\d+\\) /,'');
+ function retitle(rows){
+   const n=rows.filter(d=>d.alerting&&!d.muted).length;
+   document.title=(n?'('+n+') ':'')+BASE_TITLE;
+ }
+ setInterval(()=>{fetch('/api/status').then(r=>r.ok?r.json():null)
+   .then(rows=>{if(Array.isArray(rows))retitle(rows);}).catch(()=>{});},600000);
+
+ // ---- filter and search -----------------------------------------------
+ // Both only HIDE rows; sorting, the drawer and paint() are untouched. A row
+ // that gets hidden with its drawer open loses the drawer, or it would float
+ // there detached from anything. Remembered for the tab's session, because
+ // several actions reload the page and losing the filter each time is worse
+ // than it surviving; the box itself shows what is being searched.
+ const legendEl=document.querySelector('.legend'),qin=document.getElementById('q'),
+       nom=document.getElementById('nomatch');
+ let fstate='';
+ try{fstate=sessionStorage.getItem('idl_f')||'';qin.value=sessionStorage.getItem('idl_q')||'';}catch(_){}
+ if(fstate&&!legendEl.querySelector('[data-f="'+fstate+'"]'))fstate='';
+ function applyFilter(){
+   const q=qin.value.trim().toLowerCase();let shown=0,any=false;
+   tb.querySelectorAll('tr.row').forEach(tr=>{any=true;
+     const ok=(!fstate||tr.dataset.state===fstate)&&(!q||(tr.dataset.q||'').includes(q));
+     if(!ok&&tr.classList.contains('open')){const nx=tr.nextElementSibling;
+       if(nx&&nx.classList.contains('drawer'))nx.remove();tr.classList.remove('open');}
+     tr.classList.toggle('off',!ok);if(ok)shown++;});
+   legendEl.classList.toggle('filtered',!!fstate);
+   legendEl.querySelectorAll('[data-f]:not(.tot)').forEach(c=>{
+     const on=c.dataset.f===fstate;c.classList.toggle('on',on);c.setAttribute('aria-pressed',on);});
+   nom.classList.toggle('show',any&&shown===0);
+   try{sessionStorage.setItem('idl_f',fstate);sessionStorage.setItem('idl_q',qin.value);}catch(_){}
+ }
+ legendEl.addEventListener('click',e=>{const c=e.target.closest('[data-f]');if(!c)return;
+   fstate=c.dataset.f===fstate?'':c.dataset.f;applyFilter();});
+ legendEl.addEventListener('keydown',e=>{
+   if((e.key==='Enter'||e.key===' ')&&e.target.matches('[data-f]')){e.preventDefault();e.target.click();}});
+ qin.addEventListener('input',applyFilter);
+ qin.addEventListener('keydown',e=>{if(e.key==='Escape'){qin.value='';applyFilter();qin.blur();}});
+ document.getElementById('qclear').addEventListener('click',()=>{fstate='';qin.value='';applyFilter();});
+ // "/" jumps to the box, the way most list pages do. Never while typing
+ // somewhere else, and never with the settings panel up, where it would
+ // move focus to a field hidden behind it.
+ document.addEventListener('keydown',e=>{
+   if(e.key!=='/'||e.ctrlKey||e.metaKey||e.altKey)return;
+   const t=e.target;
+   if(t.closest&&t.closest('input,textarea,select,[contenteditable]'))return;
+   if(document.querySelector('.sheet.on,.modal.on'))return;
+   e.preventDefault();qin.focus();qin.select();});
+ applyFilter();
 
  // Enter or Space on a focused row does what a click does. Only on the row
  // itself: the same keys inside the drawer's fields must keep their meaning.
@@ -5693,6 +5781,25 @@ def settings_sheet(method: str, n_trk: int, n_hosts: int, js_url: str,
             f'<nav>{nav}</nav><div class="pane">{panes}</div></div></div>')
 
 
+
+def _find_text(r: dict) -> str:
+    """What the search box matches a row against, lowercased once here.
+
+    Name, id, software, host and notes: the host because a tracker is often
+    known by its domain rather than its display name ("broadcasthe" for BTN),
+    and notes because that is where "the one with the passkey" was written.
+    """
+    import urllib.parse  # local, as everywhere else in this file
+    host = urllib.parse.urlsplit(r.get("url") or "").hostname or ""
+    return " ".join(str(x) for x in (r["name"], r["id"], r.get("software") or "",
+                                     host, r.get("notes") or "")).lower()
+
+
+def _attention(payloads: list) -> int:
+    """Trackers a push would be about: alerting and not muted. The tab title
+    counts these, and the page script recounts them with the same rule."""
+    return sum(1 for p in payloads if p["alerting"] and not p["muted"])
+
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
     if not authed(request):
@@ -5710,10 +5817,16 @@ async def index(request: Request):
 
     # The total leads the strip: it is the one number that is not a state, so
     # it gets the neutral color and its own divider.
-    legend = (f'<div class="tot"><b>{len(rows)}</b><span>trackers</span></div>'
+    # Every cell with trackers in it is also a filter: click one to show only
+    # that state, click it again or the total to show everything. A zero cell
+    # gets no handle at all, because a filter that empties the list is a trap.
+    legend = (f'<div class="tot" data-f="" role="button" tabindex="0" '
+              f'title="Show all trackers"><b>{len(rows)}</b><span>trackers</span></div>'
               + "".join(
-                  f'<div class="{"zero" if not counts.get(s) else ""}" '
-                  f'style="--c:var(--{s})"><b>{counts.get(s, 0)}</b>'
+                  (f'<div class="zero" style="--c:var(--{s})">' if not counts.get(s) else
+                   f'<div data-f="{s}" role="button" tabindex="0" aria-pressed="false" '
+                   f'title="Show only {STATE_LABEL.get(s, s)}" style="--c:var(--{s})">')
+                  + f'<b>{counts.get(s, 0)}</b>'
                   f'<span>{STATE_LABEL.get(s, s)}</span></div>'
                   for s in ("expired", "session", "critical", "warn", "due",
                             "unknown", "ok", "snoozed", "immune")))
@@ -5796,6 +5909,7 @@ async def index(request: Request):
         body.append(
             f'<tr class="row" id="t-{esc(r["id"])}" tabindex="0" aria-expanded="false" '
             f'data-nm="{esc(r["name"])}" '
+            f'data-q="{esc(_find_text(r))}" '
             f'data-sw="{esc(r["software"])}" data-st="{RANK[s]}" data-state="{s}" '
             f'data-seen="{"" if r["days_since"] is None else r["days_since"]}" '
             f'data-left="{"" if r["days_left"] is None else r["days_left"]}" '
@@ -5905,6 +6019,8 @@ async def index(request: Request):
     sheet = settings_sheet(method, n_trk, n_hosts, js_url, script_ver, last_check)
 
     return (PAGE
+            .replace("__TITLE__", (f"({_attention(payloads)}) " if _attention(payloads) else "")
+                     + "Idlarr - Account Activity Monitor")
             .replace("__THEME__", theme_css())
             .replace("__THEMEDATA__", theme_data())
             .replace("__ROWS__", "".join(body) or

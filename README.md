@@ -202,6 +202,16 @@ row, or focus it with Tab and press Enter, to expand a drawer with three panels:
 - **alert schedule**: the exact date each rung fires, or why it won't
 - **auth history**: recent auth events, and whether each was observed or asserted
 
+To narrow the list, click a **count** in the strip above it to show only that
+state (click it again, or the total, to show everything), or type in the
+**Find a tracker** box. It matches name, domain, software and notes, `/` jumps
+to it from anywhere on the page, and Esc clears it. Both survive a reload
+within the same tab.
+
+The tab title starts with the number of trackers needing attention, which is
+the same count a push would be about: alerting and not muted. So `(3) Idlarr`
+in a pinned tab tells you without opening it. It refreshes every ten minutes.
+
 The **Link** must stay on the same site: `host` is a separate field driving
 userscript coverage and import dedupe.
 
