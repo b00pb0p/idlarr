@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -218,6 +219,11 @@ def load_config() -> dict:
             # (an SPA that renders its menu only on click). Any selector that
             # exists ONLY when authenticated.
             merged.setdefault("auth_sel", "")
+            # Discreet: kept out of anything that leaves the signed-in page
+            # (pushes, the calendar, the summary API) under `alias`, or a
+            # numbered "Private tracker" when there is none.
+            merged["discreet"] = bool(t.get("discreet", False))
+            merged.setdefault("alias", "")
             trackers.append(merged)
         _cfg_cache.update(
             mtime=mtime,
@@ -237,6 +243,12 @@ def load_config() -> dict:
                 # worked and changed nothing on screen.
                 "theme": str(defaults.get("theme", DEFAULT_THEME)),
                 "status_url": str(defaults.get("status_url", "") or ""),
+                # A separate key from the per-tracker `discreet`, on purpose.
+                # Under one name the defaults block would merge into every
+                # tracker, and a tracker saved with `discreet: false` would
+                # then override the global switch: you would switch
+                # everything to discreet and one name would still go out.
+                "discreet_all": bool(defaults.get("discreet_all", False)),
             },
         )
     return _cfg_cache["data"]
@@ -291,7 +303,9 @@ def save_tracker_fields(tracker_id: str, inactivity_days: int | None = None,
                         snooze_until: str | None = None,
                         alert_at_pct: float | None = None,
                         url: str | None = None,
-                        auth_sel: str | None = None) -> None:
+                        auth_sel: str | None = None,
+                        discreet: bool | None = None,
+                        alias: str | None = None) -> None:
     """Rewrite one tracker's inactivity_days / verified in trackers.yml.
 
     A surgical line edit, NOT a yaml.safe_dump round-trip. The comments in
@@ -306,7 +320,8 @@ def save_tracker_fields(tracker_id: str, inactivity_days: int | None = None,
     # reported success, returned the row, and this returned before writing a
     # byte: the caller could not tell a saved edit from a discarded one.
     if all(v is None for v in (inactivity_days, verified, immune, immune_reason,
-                               notes, snooze_until, alert_at_pct, url, auth_sel)):
+                               notes, snooze_until, alert_at_pct, url, auth_sel,
+                               discreet, alias)):
         return
 
     with _write_lock:
@@ -335,6 +350,10 @@ def save_tracker_fields(tracker_id: str, inactivity_days: int | None = None,
             upsert("verified", "true" if verified else "false")
         if immune is not None:
             upsert("immune", "true" if immune else "false")
+        if discreet is not None:
+            upsert("discreet", "true" if discreet else "false")
+        if alias is not None:
+            upsert("alias", json.dumps(str(alias)))
         if alert_at_pct is not None:
             upsert("alert_at_pct", str(float(alert_at_pct)))
         if snooze_until is not None:
@@ -387,6 +406,10 @@ def save_tracker_fields(tracker_id: str, inactivity_days: int | None = None,
             raise ValueError("refusing write: alert_at_pct did not take")
         if auth_sel is not None and str(entry.get("auth_sel") or "") != str(auth_sel):
             raise ValueError("refusing write: auth_sel did not take")
+        if discreet is not None and bool(entry.get("discreet")) != bool(discreet):
+            raise ValueError("refusing write: discreet did not take")
+        if alias is not None and str(entry.get("alias") or "") != str(alias):
+            raise ValueError("refusing write: alias did not take")
 
         tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
         tmp.write_text(candidate)
@@ -441,7 +464,8 @@ def save_default_field(key: str, value) -> None:
     that tracker's limit mattered.
     """
     allowed = {"timezone", "check_hour", "alert_at_pct", "inactivity_days",
-               "alive_push_days", "backup_keep", "status_url", "theme"}
+               "alive_push_days", "backup_keep", "status_url", "theme",
+               "discreet_all"}
     if key not in allowed:
         raise KeyError(f"not a settable default: {key}")
 
@@ -460,7 +484,8 @@ def save_default_field(key: str, value) -> None:
                 end = i
                 break
 
-        rendered = json.dumps(value) if isinstance(value, str) else str(value)
+        rendered = (json.dumps(value) if isinstance(value, (str, bool))
+                    else str(value))
         pat = re.compile(rf"^(\s+){re.escape(key)}:\s*.*$")
         for i in range(start + 1, end):
             if lines[i].lstrip().startswith("#"):
@@ -1458,6 +1483,81 @@ def note_alerted(rows: list[dict], sent: list[dict], today: str) -> None:
             clear_mute(tid)
 
 
+def outward_names() -> dict[str, str]:
+    """{tracker id: the name it goes out under}, for discreet trackers only.
+
+    "Out" is anything that leaves the signed-in page: a push on a lock screen,
+    a calendar event, a dashboard tile on the wall. The status page itself is
+    not out; it is where you manage the trackers and needs their real names.
+
+    The alias when one is set. Otherwise "Private tracker", numbered in config
+    order when there is more than one, so two discreet trackers in one push
+    are still two different things. NOT the id: ids are usually the site's
+    name in lowercase, which is exactly what is being hidden.
+    """
+    cfg = load_config()
+    hidden = [t for t in cfg["trackers"] if cfg["discreet_all"] or t.get("discreet")]
+    unnamed = [t["id"] for t in hidden if not str(t.get("alias") or "").strip()]
+    out = {}
+    for t in hidden:
+        alias = str(t.get("alias") or "").strip()
+        out[t["id"]] = alias or ("Private tracker" if len(unnamed) == 1
+                                 else f"Private tracker {unnamed.index(t['id']) + 1}")
+    return out
+
+
+def outward(rows: list[dict]) -> list[dict]:
+    """Rows as they may be shown outside the page: a discreet tracker's name
+    replaced and everything that could identify it blanked. Called INSIDE each
+    outward function rather than by their callers, so a new caller cannot
+    forget it."""
+    names = outward_names()
+    # The id is replaced too. It is usually the site's name in lowercase, and
+    # it goes out as the calendar event's UID and /api/summary's `id`. Hashed
+    # rather than numbered so it stays the same when other trackers are made
+    # discreet, which keeps a subscribed calendar's events in place.
+    return [dict(r, id="private-" + hashlib.sha256(r["id"].encode()).hexdigest()[:10],
+                 name=names[r["id"]], url="", notes="", immune_reason="",
+                 software="", host="")
+            if r.get("id") in names else r for r in rows]
+
+
+def alert_schedule(r: dict) -> list[dict]:
+    """When each rung of the ladder fires for this tracker, in days from today.
+
+    ONE definition, shared by the drawer, the calendar feed and the heartbeat.
+    The drawer used to compute this in the page's JavaScript; a second copy in
+    Python for the calendar would have drifted the first time a threshold
+    moved, so the page now renders what this returns.
+
+    The thresholds restate evaluate(): due at alert_at_pct of the limit, warn
+    at 14 days left, critical at 5, expired at 0. `due` is checked AFTER the
+    absolute rungs there, so on a short limit (or the day it would tie with
+    warn) it can never fire, and it is reported as `never` rather than given a
+    date that will not happen. With that tie going to warn, no two rungs can
+    ever share a date: warn, critical and expired are 9 and 5 days apart.
+    """
+    if r.get("immune") or r.get("days_left") is None:
+        return []
+    limit, left, since = r["inactivity_days"], r["days_left"], r["days_since"]
+    # The SAME float expression evaluate() compares against, ceiled: 0.7 * 30
+    # is 21.000000000000004, so `due` really fires on day 22, and rounding it
+    # "properly" here would print a date one day before the state changes.
+    due_at = math.ceil(limit * float(r["alert_at_pct"]))
+    out = []
+    for rung, in_days in (("due", due_at - since), ("warn", left - 14),
+                          ("critical", left - 5), ("expired", left)):
+        # >=, not >: on the day due and warn coincide, evaluate() checks warn
+        # first, so the tracker goes straight to warn. The page's copy used
+        # `>`, printed "due" for that day and then dropped warn as a duplicate
+        # date, so a 42-day tracker's drawer never mentioned warn at all.
+        if rung == "due" and in_days >= left - 14:
+            out.append({"rung": "due", "in_days": None, "never": True})
+            continue
+        out.append({"rung": rung, "in_days": in_days, "never": False})
+    return out
+
+
 def statuses(now: datetime | None = None) -> list[dict]:
     """Worst first. Uses the module-level RANK rather than a local copy: this
     had its own duplicate ordering dict, so adding a state updated the page and
@@ -1476,7 +1576,7 @@ def build_notification(rows: list[dict]) -> dict | None:
     without a network, and because getting it wrong is silent -- a malformed
     push looks exactly like a quiet day.
     """
-    actionable = [r for r in rows if r["priority"]]
+    actionable = [r for r in outward(rows) if r["priority"]]
     if not actionable:
         return None
 
@@ -1553,6 +1653,45 @@ def dispatch_to(urls: list[str], title: str, body: str,
     return ok, ("" if ok else (seen[-1] if seen else "the provider refused it"))
 
 
+def heartbeat_body(rows: list[dict], every: int) -> str:
+    """What the still-alive push says: that it is running, and a summary.
+
+    The summary is what makes a weekly push worth reading rather than
+    swiping away. It counts what a real alert would be about (alerting and not
+    muted, the same rule as the tab title) and lists what turns worse before
+    the next heartbeat is due, from alert_schedule(), so it never promises a
+    date the page would not show.
+
+    The old body named the tracker with the smallest days_left as "Closest",
+    which on any install with an expired tracker was the MOST overdue one,
+    printed as "-69d left".
+    """
+    rows = outward(rows)
+    n = len(rows)
+    lines = [f"Idlarr is running. Watching {n} tracker{'' if n == 1 else 's'}."]
+    need = [r for r in rows if r.get("priority") and not r.get("muted")]
+    if need:
+        by = {}
+        for r in need:
+            by[r["state"]] = by.get(r["state"], 0) + 1
+        parts = ", ".join(f"{by[s]} {STATE_LABEL.get(s, s)}" for s in RANK if s in by)
+        lines.append(f"{len(need)} need attention: {parts}.")
+    else:
+        lines.append("Nothing needs attention.")
+    muted = sum(1 for r in rows if r.get("muted"))
+    if muted:
+        lines.append(f"{muted} muted.")
+    soon = sorted(((e["in_days"], r["name"], e["rung"]) for r in rows
+                   for e in alert_schedule(r)
+                   if not e["never"] and 0 < e["in_days"] <= every),
+                  key=lambda x: (x[0], x[1]))
+    if soon:
+        lines.append(f"Next {every} days: " + "; ".join(
+            f"{name} {rung} in {d}d" for d, name, rung in soon[:4])
+            + (f"; {len(soon) - 4} more" if len(soon) > 4 else "") + ".")
+    return "\n".join(lines)
+
+
 async def maybe_alive_push(cfg: dict, now_local: datetime) -> bool:
     """Send a low-priority "still alive" push every `alive_push_days`.
 
@@ -1586,11 +1725,7 @@ async def maybe_alive_push(cfg: dict, now_local: datetime) -> bool:
             pass          # unparseable -> treat as never sent
 
     rows = statuses()
-    worst = min((r for r in rows if r["days_left"] is not None),
-                key=lambda r: r["days_left"], default=None)
-    body = (f"Idlarr is running. Watching {len(rows)} tracker(s).\n"
-            + (f"Closest: {worst['name']}, {worst['days_left']}d left."
-               if worst else "No countdowns running yet."))
+    body = heartbeat_body(rows, every)
     ok, why = await asyncio.to_thread(dispatch, "Idlarr still alive", body, "default")
     print(f"[alive] {'sent' if ok else 'FAILED'}" + ("" if ok else f": {why}"))
     note_activity("heartbeat", ok, "sent" if ok else f"refused: {why}")
@@ -2138,6 +2273,10 @@ def clean(r: dict) -> dict:
         "blind": r.get("blind"),
         "alerting": bool(r.get("priority")),
         "muted": bool(r.get("muted")),
+        "schedule": alert_schedule(r),
+        "discreet": bool(r.get("discreet")),
+        "alias": r.get("alias", "") or "",
+        "shown_as": outward_names().get(r["id"]),
     }
 
 
@@ -2232,13 +2371,22 @@ async def set_limit(tracker_id: str, payload: dict = Body(...)):
             except ValueError as exc:
                 raise HTTPException(400, str(exc))
 
+    discreet = payload.get("discreet")
+    if discreet is not None:
+        discreet = bool(discreet)
+    alias = payload.get("alias")
+    if alias is not None:
+        # One line, short: it is a NAME shown on a lock screen. Control
+        # characters would let it carry a second line into a push.
+        alias = re.sub(r"[\x00-\x1f\x7f]", " ", str(alias)).strip()[:40]
+
     if all(v is None for v in (days, verified, immune, immune_reason, notes,
-                               snooze, pct, url, auth_sel)):
+                               snooze, pct, url, auth_sel, discreet, alias)):
         raise HTTPException(400, "nothing to update")
 
     try:
         save_tracker_fields(tracker_id, days, verified, immune, immune_reason,
-                            notes, snooze, pct, url, auth_sel)
+                            notes, snooze, pct, url, auth_sel, discreet, alias)
     except (KeyError, ValueError) as exc:
         raise HTTPException(500, f"config write refused: {exc}")
     if auth_sel is not None:
@@ -2522,6 +2670,10 @@ async def update_settings(payload: dict = Body(...)):
             raise HTTPException(400, "status_url must start with http:// or https://")
         changed["status_url"] = surl.rstrip("/")
 
+    disc = payload.get("discreet_all")
+    if disc is not None:
+        changed["discreet_all"] = bool(disc)
+
     if not changed:
         raise HTTPException(400, "nothing to update")
     try:
@@ -2535,7 +2687,7 @@ async def update_settings(payload: dict = Body(...)):
     cfg = load_config()
     return {k: cfg.get(k) for k in
             ("timezone", "check_hour", "alert_at_pct", "alive_push_days",
-             "backup_keep", "status_url")}
+             "backup_keep", "status_url", "discreet_all")}
 
 
 @app.post("/api/tracker", dependencies=[Depends(require_ui)])
@@ -2905,6 +3057,90 @@ async def history(tracker_id: str, limit: int = 5):
     return out
 
 
+def _ics_text(v: str) -> str:
+    """RFC 5545 TEXT escaping. A tracker name with a comma or a note with a
+    newline otherwise splits the property or ends the event early."""
+    return (v.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,")
+             .replace("\r\n", "\\n").replace("\n", "\\n"))
+
+
+def _ics_fold(line: str) -> str:
+    """Lines over 75 OCTETS continue on the next line after one space. Octets,
+    not characters, or a name with an accent gets split mid-character."""
+    raw = line.encode("utf-8")
+    if len(raw) <= 75:
+        return line
+    parts, cur = [], b""
+    for ch in line:
+        b = ch.encode("utf-8")
+        if len(cur) + len(b) > (75 if not parts else 74):
+            parts.append(cur.decode("utf-8"))
+            cur = b""
+        cur += b
+    parts.append(cur.decode("utf-8"))
+    return "\r\n ".join(parts)
+
+
+RUNG_TITLE = {"due": "due for a login", "warn": "14 days left",
+              "critical": "5 days left", "expired": "inactivity limit reached"}
+
+
+def calendar_ics(rows: list[dict], today: date, stamp: datetime) -> str:
+    """Every future rung of every tracker as an all-day event.
+
+    The UID is the tracker and the rung, NOT the date, so when a login pushes
+    the dates back a subscribed calendar MOVES the event instead of keeping
+    the old one beside a new one. Rungs already passed are left out: a
+    calendar is for what is coming, and the page already says what is late.
+    No alarms are attached. The pushes are the alarm; a second one from the
+    calendar for the same day is how people learn to ignore both.
+    """
+    out = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Idlarr//Alert schedule//EN",
+           "CALSCALE:GREGORIAN", "METHOD:PUBLISH", "X-WR-CALNAME:Idlarr",
+           "X-WR-CALDESC:When each tracker turns due\\, warn\\, critical and expired",
+           # A hint, honored by Apple and Outlook. Google polls on its own
+           # schedule, roughly daily, whatever this says.
+           "REFRESH-INTERVAL;VALUE=DURATION:PT6H", "X-PUBLISHED-TTL:PT6H"]
+    ts = stamp.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    for r in outward(rows):
+        for e in alert_schedule(r):
+            if e["never"] or e["in_days"] < 0:
+                continue
+            day = today + timedelta(days=e["in_days"])
+            desc = (f"Log in to {r['name']} before "
+                    f"{(today + timedelta(days=r['days_left'])).isoformat()}."
+                    f" Limit {r['inactivity_days']} days, last login "
+                    f"{r['days_since']} days ago when this was generated.")
+            if r.get("url"):
+                desc += f" {r['url']}"
+            ev = ["BEGIN:VEVENT", f"UID:{r['id']}-{e['rung']}@idlarr", f"DTSTAMP:{ts}",
+                  f"DTSTART;VALUE=DATE:{day.strftime('%Y%m%d')}",
+                  f"DTEND;VALUE=DATE:{(day + timedelta(days=1)).strftime('%Y%m%d')}",
+                  f"SUMMARY:{_ics_text(r['name'] + ': ' + RUNG_TITLE[e['rung']])}",
+                  f"DESCRIPTION:{_ics_text(desc)}", "TRANSP:TRANSPARENT"]
+            if r.get("url"):
+                ev.append(f"URL:{r['url']}")
+            out += ev + ["END:VEVENT"]
+    out.append("END:VCALENDAR")
+    return "\r\n".join(_ics_fold(line) for line in out) + "\r\n"
+
+
+@app.get("/calendar.ics", dependencies=[Depends(require_api_key)])
+async def calendar_feed():
+    """The alert schedule as a calendar subscription.
+
+    Behind the READ-ONLY key, as ?apikey=, because a calendar app subscribes
+    to a bare URL and can send no header and no session. That puts the key in
+    the URL and therefore in the calendar provider's hands, which is the whole
+    reason it is the read-only one: it cannot reset a countdown.
+    """
+    now = datetime.now(timezone.utc)
+    today = now.astimezone(local_tz()).date()
+    return Response(calendar_ics(statuses(now), today, now),
+                    media_type="text/calendar; charset=utf-8",
+                    headers={"Content-Disposition": 'inline; filename="idlarr.ics"'})
+
+
 @app.get("/api/summary", dependencies=[Depends(require_api_key)])
 async def api_summary():
     """The documented, stable shape for dashboards and monitors.
@@ -2915,7 +3151,9 @@ async def api_summary():
     point of it is that renaming a field on the status page cannot silently
     break somebody's widget.
     """
-    rows = statuses()
+    # outward(): a dashboard tile on a wall is as public as a lock screen,
+    # and `worst` and `soonest_deadline` carry a name.
+    rows = outward(statuses())
     counts = {}
     for r in rows:
         counts[r["state"]] = counts.get(r["state"], 0) + 1
@@ -4403,24 +4641,20 @@ __SHEET__
    return d.toLocaleDateString('en-GB',{day:'2-digit',month:'short',year:'numeric'});};
 
  // Only what the row cannot show: when each rung fires, and the evidence behind it.
+ // The dates come from the server's alert_schedule(), the same rule the
+ // calendar feed and the heartbeat use; only the formatting happens here.
  function schedule(d){
    if(d.immune)return '<div><span>Exempt &mdash; no alert will ever fire.</span></div>';
    if(d.days_left===null)
      return '<div><span>No auth recorded, so there is no baseline to schedule from.</span></div>';
-   const L=d.inactivity_days,left=d.days_left,since=d.days_since,pctv=d.alert_at_pct;
-   const rungs=[['due',Math.ceil(pctv*L)-since,'--due'],['warn',left-14,'--warn'],
-                ['critical',left-5,'--critical'],['expired',left,'--expired']];
-   let out='',seen=new Set();
-   for(const [name,inDays,c] of rungs){
-     // 'due' is checked after the absolute rungs, so on a short limit it can
-     // never fire. Say that instead of printing a date that will not happen.
-     if(name==='due'&&inDays>left-14){
-       out+='<div class="past"><b style="--k:var('+c+')">due</b>'
+   let out='';
+   for(const e of (d.schedule||[])){
+     const c='--'+e.rung;
+     if(e.never){out+='<div class="past"><b style="--k:var('+c+')">'+e.rung+'</b>'
           +'<span>never fires at this limit</span></div>';continue;}
-     if(seen.has(inDays))continue; seen.add(inDays);
-     const past=inDays<=0;
-     out+='<div class="'+(past?'past':'')+'"><b style="--k:var('+c+')">'+name+'</b>'
-        +'<span>'+fmt(inDays)+'</span><em>'+(past?'passed':'in '+inDays+'d')+'</em></div>';
+     const past=e.in_days<=0;
+     out+='<div class="'+(past?'past':'')+'"><b style="--k:var('+c+')">'+e.rung+'</b>'
+        +'<span>'+fmt(e.in_days)+'</span><em>'+(past?'passed':'in '+e.in_days+'d')+'</em></div>';
    }
    return out;
  }
@@ -4566,6 +4800,19 @@ __SHEET__
     +(imm?'<div class="r"><label>Reason</label><div class="c">'
       +'<input class="rsn w-grow" value="'+hesc(d.immune_reason||'')
       +'" placeholder="why immune? e.g. donated, elite class"></div></div>':'')
+    // Discreet keeps the name and link out of pushes, the calendar and the
+    // summary API. `shown_as` is set whenever it is in effect, including when
+    // only the global switch put it there, in which case this button cannot
+    // undo it and says where the switch is.
+    +'<div class="r"><label>Discreet</label><div class="c">'
+    +'<button class="lk dsc'+(d.discreet?' pri':'')+'"'
+    +((d.shown_as&&!d.discreet)?' disabled title="Every tracker is discreet: Settings, General"'
+      :' title="Keep this name and link out of notifications, the calendar and the summary API"')
+    +'>'+(d.shown_as?'\u25cf On':'Off')+'</button></div></div>'
+    +(d.shown_as?'<div class="r"><label>Shown as</label><div class="c">'
+      +'<input class="als w-grow" maxlength="40" value="'+hesc(d.alias||'')
+      +'" placeholder="'+hesc(d.shown_as)+'" title="The name used in notifications '
+      +'and the calendar. Blank uses the placeholder."></div></div>':'')
     +'<div class="r"><label>Actions</label><div class="c">'
     // Only on a tracker that alerts, or one already muted: there is nothing
     // to silence on an `ok` row.
@@ -4605,15 +4852,20 @@ __SHEET__
        if(e.key==='Escape'){lim.value=orig;lim.blur();}});
      lim.addEventListener('blur',commit);}
 
+   // The CURRENT value comes from the row's data, not from a class on the
+   // button. Both of these read `on` after the 2026-08-04 drawer rebuild had
+   // started drawing the pressed state as `pri`, so Immune could never be
+   // switched off here and Confirm took two clicks to clear.
    el.querySelector('.chk').addEventListener('click',function(){
      if(this.disabled)return;
-     post('/api/limit/'+d.id,{verified:!this.classList.contains('on')}).then(r=>{
-       refresh(r);this.classList.toggle('on',r.verified);
-       this.innerHTML=r.verified?'\\u2713 confirmed':'confirm';
+     const cur=JSON.parse(tr.dataset.row).verified;
+     post('/api/limit/'+d.id,{verified:!cur}).then(r=>{
+       refresh(r);this.classList.toggle('pri',r.verified);
+       this.innerHTML=r.verified?'\\u2713 Confirmed':'Confirm';
        msg(r.verified?'confirmed':'confirmation cleared','good');}).catch(e=>msg(e.message,'bad'));});
 
    el.querySelector('.imm').addEventListener('click',function(){
-     const next=!this.classList.contains('on');
+     const next=!JSON.parse(tr.dataset.row).immune;
      post('/api/limit/'+d.id,{immune:next}).then(r=>{refresh(r);
        el.remove();tr.classList.remove('open');drawer(tr);
        msg(next?'immune, it will never alert':'immunity cleared','good');})
@@ -4626,6 +4878,22 @@ __SHEET__
          refresh(r);msg('reason saved','good');}).catch(e=>{msg(e.message,'bad');rsn.value=last;});};
      rsn.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();rsn.blur();}});
      rsn.addEventListener('blur',save);}
+
+   // Redrawn on change, like Immune, because the Shown as row comes and goes.
+   el.querySelector('.dsc').addEventListener('click',function(){
+     if(this.disabled)return;
+     const next=!JSON.parse(tr.dataset.row).discreet;
+     post('/api/limit/'+d.id,{discreet:next}).then(r=>{refresh(r);
+       el.remove();tr.classList.remove('open');drawer(tr);})
+      .catch(e=>msg(e.message,'bad'));});
+   const als=el.querySelector('.als');
+   if(als){let last=als.value;
+     const save=()=>{if(als.value===last)return;
+       post('/api/limit/'+d.id,{alias:als.value}).then(r=>{last=r.alias;als.value=r.alias;
+         als.placeholder=r.shown_as||'';refresh(r);msg('shown as '+(r.shown_as||''),'good');})
+        .catch(e=>{msg(e.message,'bad');als.value=last;});};
+     als.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();als.blur();}});
+     als.addEventListener('blur',save);}
 
    const snz=el.querySelector('.snz');
    if(snz){let last=snz.value;
@@ -5238,7 +5506,8 @@ __SHEET__
        alert_at_pct:document.getElementById('setPct').value,
        alive_push_days:document.getElementById('setAlive').value,
        backup_keep:document.getElementById('setKeep').value,
-       status_url:document.getElementById('setUrl').value})});
+       status_url:document.getElementById('setUrl').value,
+       discreet_all:document.getElementById('setDisc').value==='1'})});
    const d=await r.json().catch(()=>({}));
    setSave.disabled=false;
    if(!r.ok){setErr.textContent=d.detail||('failed ('+r.status+')');return;}
@@ -5276,6 +5545,14 @@ __SHEET__
      apicopy.textContent='Copied';setTimeout(()=>apicopy.textContent=o,1600);};
    if(navigator.clipboard)navigator.clipboard.writeText(apik.value).then(done,()=>{});
    else{apik.select();document.execCommand('copy');done();}});
+ const calcopy=document.getElementById('calcopy');
+ if(calcopy)calcopy.addEventListener('click',()=>{
+   const url=(calcopy.dataset.base||location.origin)+'/calendar.ics?apikey='+encodeURIComponent(apik.value);
+   const done=()=>{const o=calcopy.textContent;
+     calcopy.textContent='Copied';setTimeout(()=>calcopy.textContent=o,1600);};
+   if(navigator.clipboard)navigator.clipboard.writeText(url).then(done,()=>{});
+   else{const t=document.createElement('textarea');t.value=url;document.body.appendChild(t);
+     t.select();document.execCommand('copy');t.remove();done();}});
  if(apinew)apinew.addEventListener('click',async()=>{
    // Two-step. Regenerating silently breaks every widget already using it, and
    // there is no undo: the old value is gone the moment the server writes.
@@ -5472,6 +5749,10 @@ def settings_sheet(method: str, n_trk: int, n_hosts: int, js_url: str,
     pct_opts = "".join(
         f'<option value="{v/100:.2f}"{" selected" if abs(pct_now - v/100) < 0.001 else ""}>'
         f'{v}%</option>' for v in range(40, 100, 5))
+    disc_on = bool(cfg.get("discreet_all"))
+    disc_opts = "".join(
+        f'<option value="{v}"{" selected" if disc_on == (v == "1") else ""}>{label}</option>'
+        for v, label in (("0", "Off"), ("1", "All trackers")))
     cur_theme = theme()
     theme_opts = "".join(
         f'<option value="{k}"{" selected" if k == cur_theme else ""}>'
@@ -5497,6 +5778,11 @@ def settings_sheet(method: str, n_trk: int, n_hosts: int, js_url: str,
                "due. The first one arrives shortly after you switch this on, so "
                "you know it works; after that they land with the daily check.",
                f'<select id="setAlive">{alive_opts}</select>')
+        + _row("Discreet",
+               "Keep every tracker's name and link out of notifications, the "
+               "calendar and the summary API, for a phone other people see. "
+               "To hide only some, use Discreet in a tracker's drawer.",
+               f'<select id="setDisc">{disc_opts}</select>')
         + _row("", "", '<button class="lk pri" id="setSave">Save</button>')
         + '<p class="e" id="setErr"></p>'
         # "Nightly backup" was wrong — it runs inside the daily check, not at
@@ -5751,6 +6037,17 @@ def settings_sheet(method: str, n_trk: int, n_hosts: int, js_url: str,
         + _row("Endpoint", "The stable one. <code>/api/status</code> exists but "
                            "its shape follows the page, so it can change.",
                '<span class="val">/api/summary</span>')
+        # Built client-side from the key field, so Regenerate does not leave a
+        # stale link to copy. The base is STATUS_URL when set, because the
+        # address you happen to be browsing from may not be one a calendar
+        # app can reach.
+        + _row("Calendar", "Subscribe in a calendar app to see when each "
+                           "tracker turns due, warn, critical and expired. "
+                           "The app has to reach this address, so a "
+                           "Tailscale-only install works from a device on "
+                           "your tailnet but not with Google Calendar.",
+               f'<button class="lk" id="calcopy" '
+               f'data-base="{esc((status_url() or "").rstrip("/"))}">Copy link</button>')
         + '<p class="e" id="apie"></p>')
 
     sections = [

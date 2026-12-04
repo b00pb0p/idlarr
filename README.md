@@ -208,6 +208,10 @@ state (click it again, or the total, to show everything), or type in the
 to it from anywhere on the page, and Esc clears it. Both survive a reload
 within the same tab.
 
+Settings → API also has a **calendar link**. Subscribe to it in a calendar app
+and each tracker's due, warn, critical and expiry dates show up as all-day
+events, updated as you log in. See [docs/api.md](docs/api.md#get-calendarics).
+
 The tab title starts with the number of trackers needing attention, which is
 the same count a push would be about: alerting and not muted. So `(3) Idlarr`
 in a pinned tab tells you without opening it. It refreshes every ten minutes.
@@ -365,9 +369,19 @@ the backup it takes both stop, and **silence is exactly what a healthy quiet
 day looks like**. You would not find out until an account was gone.
 
 Turn on a heartbeat in *Settings → General → Still-alive push*: daily, weekly or
-monthly. It sends one low-priority message, *"Idlarr is running. Watching
-23 trackers. Closest: Anthelion, 4 days left."* Once you expect one every
-Monday, its absence means something.
+monthly. It sends one low-priority message with a short summary:
+
+```
+Idlarr is running. Watching 23 trackers.
+3 need attention: 2 expired, 1 warn.
+1 muted.
+Next 7 days: Orpheus critical in 2d; hawke.uno warn in 5d.
+```
+
+"Need attention" counts what an alert would be about, so muted trackers are
+counted separately. The last line lists what turns worse before the next
+heartbeat is due. Once you expect one every Monday, its absence means
+something.
 
 Off by default. Unrequested notifications are how people learn to ignore the
 ones that matter. It runs after the daily check and only when nothing was due,
@@ -378,10 +392,25 @@ The alternative, if you already run monitoring: point an uptime monitor at
 `/healthz`, which needs no credentials for exactly this reason.
 
 Alerts batch into **one message per day**, not one per tracker. A dozen separate
-pushes is how someone starts ignoring them. It repeats daily while anything is
-actionable. One 3am push is how accounts get lost.
+pushes is how someone starts ignoring them. See
+[How often you hear about it](#how-often-you-hear-about-it) for when a tracker
+is repeated.
 
 ## Notifications
+
+### Discreet trackers
+
+A push lands on a lock screen, a calendar event sits in a widget for days, and
+a dashboard tile can hang on a wall. If you'd rather a tracker's name didn't
+show up there, switch on **Discreet** in its drawer. It then appears in
+notifications, the heartbeat, the calendar and `/api/summary` under a name you
+choose in **Shown as**, or as *Private tracker* (numbered if there are several).
+Its link, notes and id are left out too. The status page itself still shows
+the real name, since that's where you manage it, and it's behind your sign-in.
+
+To do it for every tracker at once, set **Settings → General → Discreet** to
+*All trackers*. That overrides the per-tracker switch, so no tracker can be
+left showing by mistake.
 
 Everything goes through [Apprise](https://github.com/caronc/apprise), which
 speaks around a hundred services, **including ntfy**. One code path, nothing

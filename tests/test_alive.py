@@ -111,10 +111,17 @@ def test_a_failed_send_is_not_recorded_as_sent(cfg, monkeypatch):
     assert not app.get_state("last_alive_push")
 
 
-def test_body_names_the_closest_tracker(cfg, sent):
+def test_body_summarizes_rather_than_only_saying_alive(cfg, sent):
+    """It used to name the tracker with the smallest days_left as "Closest",
+    which on an install with anything expired was the most overdue one,
+    printed as a negative number of days left. The summary lives in
+    heartbeat_body(), covered in test_schedule.py; this pins the CALL."""
     app.record("alpha", "auth")
     run({"alive_push_days": 7, "check_hour": 9}, NOON)
-    assert "Closest:" in sent[0][1]
+    body = sent[0][1]
+    assert body.startswith("Idlarr is running. Watching 7 trackers.")
+    assert "Nothing needs attention." in body
+    assert "Closest:" not in body
 
 
 def test_unparseable_timestamp_is_treated_as_never_sent(cfg, sent):

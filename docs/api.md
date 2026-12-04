@@ -89,7 +89,7 @@ underneath you.
 |---|---|
 | `trackers` | how many you are watching, including immune ones |
 | `counts` | every state, always all nine keys, so a chart never has holes |
-| `needs_attention` | expired, critical, warn, due and logged out, added up |
+| `needs_attention` | expired, critical, warn, due and logged out, added up. Muted trackers are included; the tab title leaves them out |
 | `worst` | the tracker at the top of the page, or `null` if you have none |
 | `soonest_deadline` | the nearest real deadline, or `null` |
 | `last_check` | date of the last daily check, or `null` if none has run |
@@ -112,6 +112,10 @@ never fires.
 
 Both are `null` on a fresh install with no trackers. Handle that.
 
+A **discreet** tracker appears here under its *Shown as* name, with an `id`
+that is a stable hash rather than its real id, so a dashboard on a wall does
+not name it either.
+
 ### `GET /api/status`
 
 Every field of every tracker. Useful for building something specific, but its
@@ -123,6 +127,40 @@ expect to revisit that when Idlarr changes.
 Recent auth events for one tracker, with the date and whether each was observed
 by the userscript or entered by hand.
 
+### `GET /calendar.ics`
+
+The alert schedule as a calendar you can subscribe to: one all-day event for
+each upcoming rung of each tracker, titled like *"Orpheus: 5 days left"*. The
+dates are the same ones the drawer's *alert schedule* shows. Dates already
+passed are left out, and so are immune trackers and trackers with no login
+recorded yet.
+
+Copy the link from **Settings, API, Calendar**, or build it yourself:
+
+```
+https://idlarr.example/calendar.ics?apikey=YOUR_KEY
+```
+
+Calendar apps subscribe to a plain URL and cannot send a header, so this is
+the one endpoint where `?apikey=` is the only choice. The key ends up with
+whoever hosts your calendar. That is why it is the read-only key: the worst it
+can do in someone else's hands is show them your tracker list. Regenerate it if
+that matters to you, and re-subscribe with the new link.
+
+**The calendar app has to reach the address.** Google Calendar fetches
+subscriptions from Google's servers, so it needs a URL reachable from the
+internet. An install reachable only on your LAN or over Tailscale works with a
+calendar app that fetches from your own device while it's on that network,
+such as Apple Calendar, Thunderbird, or ICSx⁵ on Android.
+
+Discreet trackers appear under their *Shown as* name, with no link or notes.
+
+Each event keeps the same ID when its date moves, so logging in moves the
+events in a subscribed calendar instead of adding new ones. How soon that
+shows depends on the app: Apple Calendar lets you choose how often it
+refreshes, and Google checks roughly once a day whatever the feed asks for.
+No reminders are attached; Idlarr's own pushes are the reminder.
+
 ### `GET /healthz`
 
 No key needed, by design, so an uptime monitor works without credentials.
@@ -130,12 +168,13 @@ Returns `{"ok": true, "version": ..., "trackers": N}`.
 
 ## Recipes
 
-All four assume `YOUR_KEY` from *Settings, API* and your own hostname.
+All of these assume `YOUR_KEY` from *Settings, API* and your own hostname.
 
 ### A dashboard tile
 
-The commonest use. Homepage's `customapi` widget, which Glance, Dashy and most
-others mirror closely enough to adapt:
+The commonest use. This is [Homepage](https://gethomepage.dev)'s `customapi`
+widget. Other dashboards with a generic JSON widget take the same URL and key;
+only the field syntax differs.
 
 ```yaml
 - Idlarr:
@@ -150,11 +189,9 @@ others mirror closely enough to adapt:
       mappings:
         - field: needs_attention
           label: Attention
-        - field:
-            counts: expired
+        - field: counts.expired
           label: Expired
-        - field:
-            soonest_deadline: days_left
+        - field: soonest_deadline.days_left
           label: Next
           format: number
 ```
