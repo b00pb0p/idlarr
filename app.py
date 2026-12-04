@@ -220,7 +220,7 @@ def load_config() -> dict:
             # exists ONLY when authenticated.
             merged.setdefault("auth_sel", "")
             # Discreet: kept out of anything that leaves the signed-in page
-            # (pushes, the calendar, the summary API) under `alias`, or a
+            # (pushes, the heartbeat, the summary API) under `alias`, or a
             # numbered "Private tracker" when there is none.
             merged["discreet"] = bool(t.get("discreet", False))
             merged.setdefault("alias", "")
@@ -1487,7 +1487,7 @@ def outward_names() -> dict[str, str]:
     """{tracker id: the name it goes out under}, for discreet trackers only.
 
     "Out" is anything that leaves the signed-in page: a push on a lock screen,
-    a calendar event, a dashboard tile on the wall. The status page itself is
+    a dashboard tile on the wall. The status page itself is
     not out; it is where you manage the trackers and needs their real names.
 
     The alias when one is set. Otherwise "Private tracker", numbered in config
@@ -1513,9 +1513,9 @@ def outward(rows: list[dict]) -> list[dict]:
     forget it."""
     names = outward_names()
     # The id is replaced too. It is usually the site's name in lowercase, and
-    # it goes out as the calendar event's UID and /api/summary's `id`. Hashed
-    # rather than numbered so it stays the same when other trackers are made
-    # discreet, which keeps a subscribed calendar's events in place.
+    # it goes out as /api/summary's `id`. Hashed rather than numbered so it
+    # stays the same when other trackers are made discreet, which keeps a
+    # widget keyed on it pointing at the same tracker.
     return [dict(r, id="private-" + hashlib.sha256(r["id"].encode()).hexdigest()[:10],
                  name=names[r["id"]], url="", notes="", immune_reason="",
                  software="", host="")
@@ -1525,10 +1525,10 @@ def outward(rows: list[dict]) -> list[dict]:
 def alert_schedule(r: dict) -> list[dict]:
     """When each rung of the ladder fires for this tracker, in days from today.
 
-    ONE definition, shared by the drawer, the calendar feed and the heartbeat.
-    The drawer used to compute this in the page's JavaScript; a second copy in
-    Python for the calendar would have drifted the first time a threshold
-    moved, so the page now renders what this returns.
+    ONE definition, shared by the drawer and the heartbeat. The drawer used to
+    compute this in the page's JavaScript; a second copy in Python for the
+    heartbeat would have drifted the first time a threshold moved, so the
+    page now renders what this returns.
 
     The thresholds restate evaluate(): due at alert_at_pct of the limit, warn
     at 14 days left, critical at 5, expired at 0. `due` is checked AFTER the
@@ -3057,90 +3057,6 @@ async def history(tracker_id: str, limit: int = 5):
     return out
 
 
-def _ics_text(v: str) -> str:
-    """RFC 5545 TEXT escaping. A tracker name with a comma or a note with a
-    newline otherwise splits the property or ends the event early."""
-    return (v.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,")
-             .replace("\r\n", "\\n").replace("\n", "\\n"))
-
-
-def _ics_fold(line: str) -> str:
-    """Lines over 75 OCTETS continue on the next line after one space. Octets,
-    not characters, or a name with an accent gets split mid-character."""
-    raw = line.encode("utf-8")
-    if len(raw) <= 75:
-        return line
-    parts, cur = [], b""
-    for ch in line:
-        b = ch.encode("utf-8")
-        if len(cur) + len(b) > (75 if not parts else 74):
-            parts.append(cur.decode("utf-8"))
-            cur = b""
-        cur += b
-    parts.append(cur.decode("utf-8"))
-    return "\r\n ".join(parts)
-
-
-RUNG_TITLE = {"due": "due for a login", "warn": "14 days left",
-              "critical": "5 days left", "expired": "inactivity limit reached"}
-
-
-def calendar_ics(rows: list[dict], today: date, stamp: datetime) -> str:
-    """Every future rung of every tracker as an all-day event.
-
-    The UID is the tracker and the rung, NOT the date, so when a login pushes
-    the dates back a subscribed calendar MOVES the event instead of keeping
-    the old one beside a new one. Rungs already passed are left out: a
-    calendar is for what is coming, and the page already says what is late.
-    No alarms are attached. The pushes are the alarm; a second one from the
-    calendar for the same day is how people learn to ignore both.
-    """
-    out = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Idlarr//Alert schedule//EN",
-           "CALSCALE:GREGORIAN", "METHOD:PUBLISH", "X-WR-CALNAME:Idlarr",
-           "X-WR-CALDESC:When each tracker turns due\\, warn\\, critical and expired",
-           # A hint, honored by Apple and Outlook. Google polls on its own
-           # schedule, roughly daily, whatever this says.
-           "REFRESH-INTERVAL;VALUE=DURATION:PT6H", "X-PUBLISHED-TTL:PT6H"]
-    ts = stamp.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    for r in outward(rows):
-        for e in alert_schedule(r):
-            if e["never"] or e["in_days"] < 0:
-                continue
-            day = today + timedelta(days=e["in_days"])
-            desc = (f"Log in to {r['name']} before "
-                    f"{(today + timedelta(days=r['days_left'])).isoformat()}."
-                    f" Limit {r['inactivity_days']} days, last login "
-                    f"{r['days_since']} days ago when this was generated.")
-            if r.get("url"):
-                desc += f" {r['url']}"
-            ev = ["BEGIN:VEVENT", f"UID:{r['id']}-{e['rung']}@idlarr", f"DTSTAMP:{ts}",
-                  f"DTSTART;VALUE=DATE:{day.strftime('%Y%m%d')}",
-                  f"DTEND;VALUE=DATE:{(day + timedelta(days=1)).strftime('%Y%m%d')}",
-                  f"SUMMARY:{_ics_text(r['name'] + ': ' + RUNG_TITLE[e['rung']])}",
-                  f"DESCRIPTION:{_ics_text(desc)}", "TRANSP:TRANSPARENT"]
-            if r.get("url"):
-                ev.append(f"URL:{r['url']}")
-            out += ev + ["END:VEVENT"]
-    out.append("END:VCALENDAR")
-    return "\r\n".join(_ics_fold(line) for line in out) + "\r\n"
-
-
-@app.get("/calendar.ics", dependencies=[Depends(require_api_key)])
-async def calendar_feed():
-    """The alert schedule as a calendar subscription.
-
-    Behind the READ-ONLY key, as ?apikey=, because a calendar app subscribes
-    to a bare URL and can send no header and no session. That puts the key in
-    the URL and therefore in the calendar provider's hands, which is the whole
-    reason it is the read-only one: it cannot reset a countdown.
-    """
-    now = datetime.now(timezone.utc)
-    today = now.astimezone(local_tz()).date()
-    return Response(calendar_ics(statuses(now), today, now),
-                    media_type="text/calendar; charset=utf-8",
-                    headers={"Content-Disposition": 'inline; filename="idlarr.ics"'})
-
-
 @app.get("/api/summary", dependencies=[Depends(require_api_key)])
 async def api_summary():
     """The documented, stable shape for dashboards and monitors.
@@ -4642,7 +4558,7 @@ __SHEET__
 
  // Only what the row cannot show: when each rung fires, and the evidence behind it.
  // The dates come from the server's alert_schedule(), the same rule the
- // calendar feed and the heartbeat use; only the formatting happens here.
+ // heartbeat uses; only the formatting happens here.
  function schedule(d){
    if(d.immune)return '<div><span>Exempt &mdash; no alert will ever fire.</span></div>';
    if(d.days_left===null)
@@ -4800,19 +4716,19 @@ __SHEET__
     +(imm?'<div class="r"><label>Reason</label><div class="c">'
       +'<input class="rsn w-grow" value="'+hesc(d.immune_reason||'')
       +'" placeholder="why immune? e.g. donated, elite class"></div></div>':'')
-    // Discreet keeps the name and link out of pushes, the calendar and the
+    // Discreet keeps the name and link out of pushes, the heartbeat and the
     // summary API. `shown_as` is set whenever it is in effect, including when
     // only the global switch put it there, in which case this button cannot
     // undo it and says where the switch is.
     +'<div class="r"><label>Discreet</label><div class="c">'
     +'<button class="lk dsc'+(d.discreet?' pri':'')+'"'
     +((d.shown_as&&!d.discreet)?' disabled title="Every tracker is discreet: Settings, General"'
-      :' title="Keep this name and link out of notifications, the calendar and the summary API"')
+      :' title="Keep this name and link out of notifications and the summary API"')
     +'>'+(d.shown_as?'\u25cf On':'Off')+'</button></div></div>'
     +(d.shown_as?'<div class="r"><label>Shown as</label><div class="c">'
       +'<input class="als w-grow" maxlength="40" value="'+hesc(d.alias||'')
       +'" placeholder="'+hesc(d.shown_as)+'" title="The name used in notifications '
-      +'and the calendar. Blank uses the placeholder."></div></div>':'')
+      +'and the summary API. Blank uses the placeholder."></div></div>':'')
     +'<div class="r"><label>Actions</label><div class="c">'
     // Only on a tracker that alerts, or one already muted: there is nothing
     // to silence on an `ok` row.
@@ -5545,14 +5461,6 @@ __SHEET__
      apicopy.textContent='Copied';setTimeout(()=>apicopy.textContent=o,1600);};
    if(navigator.clipboard)navigator.clipboard.writeText(apik.value).then(done,()=>{});
    else{apik.select();document.execCommand('copy');done();}});
- const calcopy=document.getElementById('calcopy');
- if(calcopy)calcopy.addEventListener('click',()=>{
-   const url=(calcopy.dataset.base||location.origin)+'/calendar.ics?apikey='+encodeURIComponent(apik.value);
-   const done=()=>{const o=calcopy.textContent;
-     calcopy.textContent='Copied';setTimeout(()=>calcopy.textContent=o,1600);};
-   if(navigator.clipboard)navigator.clipboard.writeText(url).then(done,()=>{});
-   else{const t=document.createElement('textarea');t.value=url;document.body.appendChild(t);
-     t.select();document.execCommand('copy');t.remove();done();}});
  if(apinew)apinew.addEventListener('click',async()=>{
    // Two-step. Regenerating silently breaks every widget already using it, and
    // there is no undo: the old value is gone the moment the server writes.
@@ -5779,8 +5687,8 @@ def settings_sheet(method: str, n_trk: int, n_hosts: int, js_url: str,
                "you know it works; after that they land with the daily check.",
                f'<select id="setAlive">{alive_opts}</select>')
         + _row("Discreet",
-               "Keep every tracker's name and link out of notifications, the "
-               "calendar and the summary API, for a phone other people see. "
+               "Keep every tracker's name and link out of notifications and the "
+               "summary API, for a phone other people see. "
                "To hide only some, use Discreet in a tracker's drawer.",
                f'<select id="setDisc">{disc_opts}</select>')
         + _row("", "", '<button class="lk pri" id="setSave">Save</button>')
@@ -6037,17 +5945,6 @@ def settings_sheet(method: str, n_trk: int, n_hosts: int, js_url: str,
         + _row("Endpoint", "The stable one. <code>/api/status</code> exists but "
                            "its shape follows the page, so it can change.",
                '<span class="val">/api/summary</span>')
-        # Built client-side from the key field, so Regenerate does not leave a
-        # stale link to copy. The base is STATUS_URL when set, because the
-        # address you happen to be browsing from may not be one a calendar
-        # app can reach.
-        + _row("Calendar", "Subscribe in a calendar app to see when each "
-                           "tracker turns due, warn, critical and expired. "
-                           "The app has to reach this address, so a "
-                           "Tailscale-only install works from a device on "
-                           "your tailnet but not with Google Calendar.",
-               f'<button class="lk" id="calcopy" '
-               f'data-base="{esc((status_url() or "").rstrip("/"))}">Copy link</button>')
         + '<p class="e" id="apie"></p>')
 
     sections = [

@@ -208,10 +208,6 @@ state (click it again, or the total, to show everything), or type in the
 to it from anywhere on the page, and Esc clears it. Both survive a reload
 within the same tab.
 
-Settings → API also has a **calendar link**. Subscribe to it in a calendar app
-and each tracker's due, warn, critical and expiry dates show up as all-day
-events, updated as you log in. See [docs/api.md](docs/api.md#get-calendarics).
-
 The tab title starts with the number of trackers needing attention, which is
 the same count a push would be about: alerting and not muted. So `(3) Idlarr`
 in a pinned tab tells you without opening it. It refreshes every ten minutes.
@@ -400,10 +396,9 @@ is repeated.
 
 ### Discreet trackers
 
-A push lands on a lock screen, a calendar event sits in a widget for days, and
-a dashboard tile can hang on a wall. If you'd rather a tracker's name didn't
+A push lands on a lock screen, and a dashboard tile can hang on a wall. If you'd rather a tracker's name didn't
 show up there, switch on **Discreet** in its drawer. It then appears in
-notifications, the heartbeat, the calendar and `/api/summary` under a name you
+notifications, the heartbeat and `/api/summary` under a name you
 choose in **Shown as**, or as *Private tracker* (numbered if there are several).
 Its link, notes and id are left out too. The status page itself still shows
 the real name, since that's where you manage it, and it's behind your sign-in.

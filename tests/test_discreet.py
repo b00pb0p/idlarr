@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Discreet trackers: kept out of anything that leaves the signed-in page.
 
-A push lands on a lock screen, a calendar event sits in a widget for days, and
-a dashboard tile hangs on a wall. Any of them can name a tracker you would
+A push lands on a lock screen and a dashboard tile hangs on a wall. Any of them can name a tracker you would
 rather nobody saw over your shoulder. A discreet tracker goes out under an
 alias, or a numbered "Private tracker", with its link, notes and id removed.
 One switch in General does it for every tracker. Suggested 2026-12-04.
@@ -81,7 +80,7 @@ def ago(tid, days):
 
 @pytest.fixture
 def gamma_alerting(cfg):
-    ago("gamma", 27)          # critical: in the push, the calendar and the heartbeat
+    ago("gamma", 27)          # critical: in the push and the heartbeat
     ago("alpha", 27)          # critical too, and NOT discreet
     return cfg
 
@@ -94,7 +93,6 @@ def outputs(client):
     return {
         "push": push["title"] + "\n" + push["body"],
         "heartbeat": app.heartbeat_body(rows, 7),
-        "calendar": client.get("/calendar.ics").text.replace("\r\n ", ""),
         "summary": client.get("/api/summary").text,
     }
 
@@ -124,7 +122,7 @@ def test_the_single_tracker_title_is_masked_too(cfg, client):
 def test_the_alias_is_used_when_set(gamma_alerting, client):
     set_tracker(gamma_alerting, "gamma", discreet=True, alias="Book club")
     out = outputs(client)
-    assert "Book club" in out["push"] and "Book club" in out["calendar"]
+    assert "Book club" in out["push"] and "Book club" in out["heartbeat"]
 
 
 def test_several_without_an_alias_are_told_apart(gamma_alerting, client):
@@ -148,12 +146,13 @@ def test_a_tracker_switched_off_cannot_escape_the_global_switch(gamma_alerting, 
     assert not SECRET.search(outputs(client)["push"])
 
 
-def test_the_calendar_uid_does_not_carry_the_id(gamma_alerting, client):
-    set_tracker(gamma_alerting, "gamma", discreet=True)
-    uids = re.findall(r"UID:(\S+)", client.get("/calendar.ics").text)
-    assert uids and not any("gamma" in u for u in uids)
-    # stable, so a subscribed calendar moves the event rather than duplicating it
-    assert uids == re.findall(r"UID:(\S+)", client.get("/calendar.ics").text)
+def test_the_summary_id_does_not_carry_the_real_id(cfg, client):
+    ago("gamma", 27)          # the only countdown, so it is the soonest deadline
+    set_tracker(cfg, "gamma", discreet=True)
+    first = client.get("/api/summary").json()["soonest_deadline"]["id"]
+    assert first.startswith("private-") and "gamma" not in first
+    # stable, so a widget keyed on it keeps pointing at the same tracker
+    assert first == client.get("/api/summary").json()["soonest_deadline"]["id"]
 
 
 def test_the_status_page_still_shows_the_real_name(gamma_alerting, client):
