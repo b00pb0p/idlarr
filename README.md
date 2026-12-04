@@ -195,10 +195,10 @@ being how much of that tracker's window has burned. Blanks always sort last, so
 a tracker with no data can never outrank one that's expiring.
 
 Click a **name** to open that tracker in a new tab. Click anywhere else on the
-row to expand a drawer with three panels:
+row, or focus it with Tab and press Enter, to expand a drawer with three panels:
 
 - **controls**: link, detect, limit, alert threshold, snooze, notes, `confirm`,
-  `immune` (with a reason field), `seen`, `undo`, `remove`
+  `immune` (with a reason field), `mute`, `seen`, `undo`, `remove`
 - **alert schedule**: the exact date each rung fires, or why it won't
 - **auth history**: recent auth events, and whether each was observed or asserted
 
@@ -321,6 +321,20 @@ Relative to each tracker's inactivity limit:
 
 The right-hand column is the Apprise severity, which each service renders in its
 own way: a color in Discord, a priority level in Pushover, a tag in ntfy.
+
+### How often you hear about it
+
+A tracker is pushed when its state **changes**, then reminded weekly while it
+stays the same. `critical`, `expired` and `logged out` are the exceptions and
+repeat daily, because there a day matters. Without this, a tracker on a long
+limit would send the same `due` message every day for months.
+
+To silence one tracker, open its row and press **Mute**. It stays quiet until
+its state changes (logging in, or moving on to the next rung), then alerts
+normally again, so nothing needs remembering. Use it for an account you already
+know about, such as a site that is down. A muted row carries a small bell icon.
+For a known return date use **snooze**; for an account that can never be pruned,
+**immune**.
 
 `unknown` is the state every tracker starts in, and it stays there until the
 userscript reports an authenticated visit. It is silent on purpose: there is no

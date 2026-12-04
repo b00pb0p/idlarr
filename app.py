@@ -1103,6 +1103,7 @@ def evaluate(tracker: dict, now: datetime | None = None) -> dict:
         blind = None
     out["blind"] = blind
     out["label"] = STATE_LABEL.get(out["state"], out["state"])
+    out["muted"] = bool(out["priority"]) and is_muted(out)
     if blind and out["state"] == "session":
         out["label"] = CANT_TELL
         out["reason"] = ("Idlarr can't tell if you're signed in here. "
@@ -1355,6 +1356,108 @@ def clear_blind(tracker_id: str) -> bool:
     return True
 
 
+# ------------------------------------------------------- alert repetition
+#
+# Every daily check used to send every tracker that needed attention, and
+# nothing remembered what had already been said. A 365-day tracker sits in
+# `due` from day 237 to day 351: about 114 identical pushes before anything
+# changed. An expired tracker on a dead site alerted every day indefinitely,
+# with no way to stop it short of a snooze date or permanent immunity.
+# Reported 2026-12-04. Pushes you learn to ignore are how an account is lost.
+#
+# Now a tracker is pushed when its state CHANGES, then repeated every
+# REPEAT_DAYS while it stays put. The three states where a day matters repeat
+# daily. And any alerting tracker can be muted until its state changes.
+
+REPEAT_DAYS = 7
+MUTE_SVG = ('<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.4 4.6A6 6 0 0 1 18 10c0 4 1.4 5.8 2 6.6M6.2 6.6A6 6 0 0 0 6 10c0 5-2 7-2 7h13"/><path d="M10.3 20a1.9 1.9 0 0 0 3.4 0M3 3l18 18"/></svg>')
+URGENT_DAILY = frozenset(("critical", "expired", "session"))
+
+
+def _state_json(key: str) -> dict | None:
+    raw = get_state(key, "") or ""
+    if not raw:
+        return None
+    try:
+        d = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def mute_for(tracker_id: str) -> dict | None:
+    """{"state", "at"} while muted. Keyed on the STATE it was muted in, so it
+    lapses the moment the state moves, and nothing has to remember to undo it.
+    That is the difference from immune, which is forever, and from snooze,
+    which needs a date nobody knows for a site that is simply gone."""
+    return _state_json(f"mute_{tracker_id}")
+
+
+def is_muted(row: dict) -> bool:
+    m = mute_for(row["id"])
+    return bool(m and m.get("state") == row["state"])
+
+
+def clear_mute(tracker_id: str) -> None:
+    if get_state(f"mute_{tracker_id}", ""):
+        del_state(f"mute_{tracker_id}")
+
+
+def alerted_for(tracker_id: str) -> dict | None:
+    """{"state", "on"}: what the last push SAID about this tracker, and the
+    local date it went out."""
+    return _state_json(f"alerted_{tracker_id}")
+
+
+def alert_rows(rows: list[dict], today: str) -> tuple[list[dict], int]:
+    """The rows worth pushing today, and how many were held back as repeats.
+
+    Pushed: anything new or changed since the last push about it, anything in
+    an URGENT_DAILY state, and anything last pushed REPEAT_DAYS or more ago.
+    An unreadable record or date counts as never pushed: a corrupt record
+    must cost a duplicate, never a missed alert.
+    """
+    out, held = [], 0
+    day = date.fromisoformat(today)
+    for r in rows:
+        if not r.get("priority") or r.get("muted"):
+            continue
+        last = alerted_for(r["id"])
+        if not last or last.get("state") != r["state"] or r["state"] in URGENT_DAILY:
+            out.append(r)
+            continue
+        try:
+            gap = (day - date.fromisoformat(str(last.get("on")))).days
+        except ValueError:
+            gap = REPEAT_DAYS
+        if gap >= REPEAT_DAYS:
+            out.append(r)
+        else:
+            held += 1
+    return out, held
+
+
+def note_alerted(rows: list[dict], sent: list[dict], today: str) -> None:
+    """Record what was pushed, and forget what no longer alerts.
+
+    Called only after a SUCCESSFUL send: recording a failed one would hold the
+    retry back as a "repeat" of a message that never arrived. A tracker that
+    stopped alerting is forgotten, so returning to the same state later counts
+    as a change. A stale mute (muted in a state it has since left) is cleared
+    here as well, so that returning to that state alerts again.
+    """
+    sent_ids = {r["id"] for r in sent}
+    for r in rows:
+        tid = r["id"]
+        if tid in sent_ids:
+            set_state(f"alerted_{tid}", json.dumps({"state": r["state"], "on": today}))
+        elif not r.get("priority") and get_state(f"alerted_{tid}", ""):
+            del_state(f"alerted_{tid}")
+        m = mute_for(tid)
+        if m and m.get("state") != r["state"]:
+            clear_mute(tid)
+
+
 def statuses(now: datetime | None = None) -> list[dict]:
     """Worst first. Uses the module-level RANK rather than a local copy: this
     had its own duplicate ordering dict, so adding a state updated the page and
@@ -1496,16 +1599,22 @@ async def maybe_alive_push(cfg: dict, now_local: datetime) -> bool:
     return ok
 
 
-async def notify(rows: list[dict]) -> None:
+async def notify(rows: list[dict], held: int = 0) -> bool:
+    """Send the batched alert. True only when a push actually went out.
+
+    `held` is how many trackers were left out as repeats. It is said in the
+    log and the activity panel, because "nothing due" on a day with three
+    trackers in `due` would read as a bug."""
     payload = build_notification(rows)
     if payload is None:
-        print("[notify] nothing due")
-        note_activity("alert", True, "nothing due")
-        return
+        why = f"nothing new ({held} repeat(s) held back)" if held else "nothing due"
+        print(f"[notify] {why}")
+        note_activity("alert", True, why)
+        return False
     if not notify_urls():
         print("[notify] no destinations configured -- alert not sent")
         note_activity("alert", False, "no destinations configured")
-        return
+        return False
     try:
         # Apprise is synchronous; a slow provider must not stall the scheduler.
         ok, reason = await asyncio.to_thread(
@@ -1514,10 +1623,13 @@ async def notify(rows: list[dict]) -> None:
         print(f"[notify] {'sent' if ok else 'FAILED'} ({n} line(s))"
               + ("" if ok else f": {reason}"))
         note_activity("alert", ok,
-                      f"{n} tracker(s)" if ok else f"refused: {reason}")
+                      (f"{n} tracker(s)" + (f", {held} repeat(s) held back" if held else ""))
+                      if ok else f"refused: {reason}")
+        return bool(ok)
     except Exception as exc:
         print(f"[notify] FAILED: {exc}")
         note_activity("alert", False, str(exc))
+        return False
 
 
 def backup_db(today: str) -> Path | None:
@@ -1621,7 +1733,13 @@ async def run_daily_check(today: str, by_hand: bool = False) -> dict:
     except Exception as exc:
         print(f"[backup] FAILED: {exc}")
         note_activity("backup", False, str(exc))
-    await notify(statuses())
+    rows = statuses()
+    due, held = alert_rows(rows, today)
+    sent = await notify(due, held)
+    # Recorded only on success; see note_alerted(). Nothing to send is not a
+    # failure, so trackers that stopped alerting are still forgotten then.
+    if sent or not due:
+        note_alerted(rows, due if sent else [], today)
     set_state("last_check", today)
     n = len(load_config()["trackers"])
     # Same distinction as auth_source on a tracker row: a run someone asked for
@@ -1963,6 +2081,10 @@ async def ping(payload: dict = Body(...), authorization: str | None = Header(def
         # is still an observation that detection worked; returning early on it
         # would leave a resolved marker up for the rest of the 12h window.
         clear_veto(tid)
+        # A login moves the state, which lapses a mute anyway; clearing it
+        # here means it cannot outlive a round trip back to the same state
+        # between two daily checks.
+        clear_mute(tid)
         # Same reasoning, same placement: an observed login means the script
         # CAN tell on this tracker, so the question has answered itself.
         clear_blind(tid)
@@ -1995,6 +2117,7 @@ async def mark(tracker_id: str):
     if tracker_id not in known:
         raise HTTPException(404, "unknown tracker")
     record(tracker_id, "auth", source="manual")
+    clear_mute(tracker_id)
     return Response(status_code=303, headers={"Location": "/"})
 
 
@@ -2013,6 +2136,8 @@ def clean(r: dict) -> dict:
         "label": r.get("label") or r["state"],
         "auth_sel": r.get("auth_sel", "") or "",
         "blind": r.get("blind"),
+        "alerting": bool(r.get("priority")),
+        "muted": bool(r.get("muted")),
     }
 
 
@@ -2121,6 +2246,28 @@ async def set_limit(tracker_id: str, payload: dict = Body(...)):
         # selector, and the next visit will ask again if it still cannot tell.
         clear_blind(tracker_id)
 
+    row = next(r for r in statuses() if r["id"] == tracker_id)
+    return clean(row)
+
+
+@app.post("/api/mute/{tracker_id}", dependencies=[Depends(require_ui)])
+async def mute(tracker_id: str, payload: dict = Body(...)):
+    """Mute a tracker's alerts until its state changes, or unmute it.
+
+    Only an ALERTING tracker can be muted: there is nothing to silence on one
+    that is `ok`, and a mute recorded there would wait silently for the first
+    alert and swallow it.
+    """
+    row = next((r for r in statuses() if r["id"] == tracker_id), None)
+    if row is None:
+        raise HTTPException(404, "unknown tracker")
+    if payload.get("mute", True):
+        if not row["priority"]:
+            raise HTTPException(400, "this tracker is not alerting, so there is nothing to mute")
+        set_state(f"mute_{tracker_id}", json.dumps(
+            {"state": row["state"], "at": datetime.now(local_tz()).strftime("%Y-%m-%d %H:%M")}))
+    else:
+        clear_mute(tracker_id)
     row = next(r for r in statuses() if r["id"] == tracker_id)
     return clean(row)
 
@@ -3699,6 +3846,12 @@ PAGE = """<!doctype html>
   td.nm .blind{display:inline-flex;vertical-align:middle;margin-left:5px;
     color:var(--warn);cursor:help}
   td.nm .blind svg{display:block;pointer-events:none}
+  /* Muted: something you chose, so the quiet note colour rather than a warning. */
+  td.nm .muted{display:inline-flex;vertical-align:middle;margin-left:5px;
+    color:var(--dim);cursor:help}
+  td.nm .muted svg{display:block;pointer-events:none}
+  /* Rows open their drawer from the keyboard too, so focus has to be visible. */
+  tr.row:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
   /* Stacked, not inline: the badge beside the software read as a second word
      of it, and a long software name pushed the badge out of the column. */
   td.nm .m2{display:flex;flex-direction:column;align-items:flex-start;gap:4px;
@@ -4207,6 +4360,9 @@ __SHEET__
  // Display names, where they differ from the state key. Mirrors STATE_LABEL
  // in app.py; a test asserts the two agree.
  const SLBL={session:'logged out'};
+ // Filled server-side from MUTE_SVG, so the row the server renders and the one
+ // paint() builds carry the same icon from one definition.
+ const MUTE_SVG=__MUTESVG__;
 
  const post=(u,b)=>fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},
    body:JSON.stringify(b||{})}).then(async r=>{const d=await r.json().catch(()=>({}));
@@ -4258,6 +4414,11 @@ __SHEET__
    // here. Un-marking does not bring it back until a reload: whether it should
    // show is decided on the server, and a stale absence alarms nobody.
    const vq=tr.querySelector('td.nm .veto'); if(vq&&d.immune)vq.remove();
+   const mq=tr.querySelector('td.nm .muted');
+   if(mq&&!d.muted)mq.remove();
+   if(!mq&&d.muted){const m=document.createElement('span');m.className='muted';
+     m.title="Alerts muted until this tracker's state changes. Open the row to unmute.";
+     m.innerHTML=MUTE_SVG;tr.querySelector('td.nm').insertBefore(m,tr.querySelector('td.nm .m2'));}
    // The countdown carries its unit as a child, so textContent= would wipe it.
    // `td.seen` and `td.lim` are gone -- last auth and the limit share the
    // elapsed cell's meta line now.
@@ -4375,6 +4536,10 @@ __SHEET__
       +'<input class="rsn w-grow" value="'+hesc(d.immune_reason||'')
       +'" placeholder="why immune? e.g. donated, elite class"></div></div>':'')
     +'<div class="r"><label>Actions</label><div class="c">'
+    // Only on a tracker that alerts, or one already muted: there is nothing
+    // to silence on an `ok` row.
+    +((d.alerting||d.muted)?'<button class="lk mute'+(d.muted?' pri':'')+'">'
+      +(d.muted?'Unmute':'Mute')+'</button>':'')
     +'<button class="lk seen">Seen</button>'
     +'<button class="lk undo">Undo</button>'
     +'<button class="lk del">Remove</button></div></div>'
@@ -4520,6 +4685,15 @@ __SHEET__
        const row=rows.find(x=>x.id===d.id);refresh(row);
        el.remove();tr.classList.remove('open');drawer(tr);}).catch(e=>msg(e.message,'bad'));});
 
+   const muteBtn=el.querySelector('.mute');
+   if(muteBtn)muteBtn.addEventListener('click',()=>{
+     const on=!d.muted;
+     post('/api/mute/'+d.id,{mute:on}).then(r=>{refresh(r);paint(tr,r);
+       el.remove();tr.classList.remove('open');drawer(tr);
+       msg(on?'muted. No alerts until its state changes'
+             :'unmuted. It alerts again from the next daily check','good');})
+      .catch(e=>msg(e.message,'bad'));});
+
    el.querySelector('.undo').addEventListener('click',()=>{
      post('/api/unmark/'+d.id).then(res=>{
        if(!res.removed){msg('no auth event to undo','bad');return;}
@@ -4543,6 +4717,19 @@ __SHEET__
        location.reload();
      }).catch(e=>msg(e.message,'bad'));});
  }
+
+ // Enter or Space on a focused row does what a click does. Only on the row
+ // itself: the same keys inside the drawer's fields must keep their meaning.
+ tb.addEventListener('keydown',e=>{
+   if((e.key==='Enter'||e.key===' ')&&e.target.matches('tr.row')){
+     e.preventDefault();e.target.click();}
+ });
+ // aria-expanded follows the `open` class, wherever that is set. There are
+ // half a dozen places that open or close a drawer; one observer keeps them
+ // all honest rather than each remembering.
+ new MutationObserver(ms=>ms.forEach(m=>{const t=m.target;
+   if(t.matches&&t.matches('tr.row'))t.setAttribute('aria-expanded',t.classList.contains('open'));}))
+   .observe(tb,{attributes:true,attributeFilter:['class'],subtree:true});
 
  tb.addEventListener('click',e=>{
    if(e.target.closest('a')||e.target.closest('.d'))return;
@@ -5601,10 +5788,14 @@ async def index(request: Request):
                  'aria-hidden="true"><circle cx="12" cy="12" r="9.5"/>'
                  '<path d="M9.4 9.3a2.7 2.7 0 1 1 3.9 2.4c-.8.5-1.3 1-1.3 2M12 17v.01"/>'
                  '</svg></span>') if bl else ""
+        muted = ('<span class="muted" title="Alerts muted until this tracker\'s '
+                 'state changes. Open the row to unmute.">' + MUTE_SVG + '</span>'
+                 ) if r.get("muted") else ""
         state_txt = (r["immune_reason"] if (r["immune"] and r["immune_reason"])
                      else (r.get("label") or STATE_LABEL.get(s, s)))
         body.append(
-            f'<tr class="row" id="t-{esc(r["id"])}" data-nm="{esc(r["name"])}" '
+            f'<tr class="row" id="t-{esc(r["id"])}" tabindex="0" aria-expanded="false" '
+            f'data-nm="{esc(r["name"])}" '
             f'data-sw="{esc(r["software"])}" data-st="{RANK[s]}" data-state="{s}" '
             f'data-seen="{"" if r["days_since"] is None else r["days_since"]}" '
             f'data-left="{"" if r["days_left"] is None else r["days_left"]}" '
@@ -5613,7 +5804,7 @@ async def index(request: Request):
             f"data-row='{json.dumps(p).replace(chr(39), '&#39;')}' "
             f'style="--c:var(--{s})">'
             f'<td class="s"></td>'
-            f'<td class="nm">{name}{hand}{note}{veto}{blind}'
+            f'<td class="nm">{name}{hand}{note}{veto}{blind}{muted}'
             f'<span class="m2"><span class="sw">{esc(r["software"])}</span>{q}</span></td>'
             f'<td class="st">{esc(state_txt)}</td>'
             f'<td class="n">{big}<small>{unit}</small></td>'
@@ -5722,7 +5913,8 @@ async def index(request: Request):
             .replace("__BANNER__", banner)
             .replace("__SIGNOUT__", signout)
             .replace("__SHEET__", sheet)
-            .replace("__AUTHMETHOD__", method))
+            .replace("__AUTHMETHOD__", method)
+            .replace("__MUTESVG__", json.dumps(MUTE_SVG)))
 
 
 if __name__ == "__main__":

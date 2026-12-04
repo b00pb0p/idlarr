@@ -53,8 +53,9 @@ def quiet(monkeypatch):
     """No real pushes. notify() is covered by its own tests."""
     sent = []
 
-    async def fake(rows):
+    async def fake(rows, held=0):
         sent.append(rows)
+        return True
     monkeypatch.setattr(app, "notify", fake)
     return sent
 
