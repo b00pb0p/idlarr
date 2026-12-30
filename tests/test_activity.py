@@ -106,7 +106,7 @@ def test_the_panel_shows_never_before_anything_has_run(cfg, monkeypatch):
     assert "Nightly backup" not in page and "Last alert" not in page
     # An activity row must not reuse a settings row's label, or the panel shows
     # two rows with the same name meaning different things.
-    assert page.count("Still-alive push") == 1
+    assert page.count("<b>Still-alive push<") == 1
     assert page.count(">never<") >= 4
 
 

@@ -177,7 +177,7 @@ def test_every_variable_used_is_defined_by_every_theme(cfg):
 
 def test_the_selector_offers_every_theme(cfg):
     html = app.settings_sheet("none", 7, 7, "/x.js")
-    sel = re.search(r'<select id="setTheme">(.*?)</select>', html, re.S)
+    sel = re.search(r'<select id="setTheme"[^>]*>(.*?)</select>', html, re.S)
     assert sel, "no theme selector"
     for key in app.THEME_KEYS:
         assert f'value="{key}"' in sel.group(1), f"{key} is not offered"
@@ -187,7 +187,7 @@ def test_the_selector_offers_every_theme(cfg):
 def test_the_selector_shows_the_saved_theme(cfg):
     app.save_default_field("theme", "contrast")
     html = app.settings_sheet("none", 7, 7, "/x.js")
-    sel = re.search(r'<select id="setTheme">(.*?)</select>', html, re.S).group(1)
+    sel = re.search(r'<select id="setTheme"[^>]*>(.*?)</select>', html, re.S).group(1)
     assert re.search(r'value="contrast" selected', sel), \
         "the dropdown does not reflect what is saved"
 
@@ -240,7 +240,7 @@ def test_the_dropdown_shows_names_only(cfg):
     like better than any wording could.
     """
     html = app.settings_sheet("none", 7, 7, "/x.js")
-    sel = re.search(r'<select id="setTheme">(.*?)</select>', html, re.S).group(1)
+    sel = re.search(r'<select id="setTheme"[^>]*>(.*?)</select>', html, re.S).group(1)
     for opt in re.findall(r'<option[^>]*>(.*?)</option>', sel):
         assert opt in {t["label"] for t in app.THEMES.values()}, \
             f"option carries more than a name: {opt!r}"

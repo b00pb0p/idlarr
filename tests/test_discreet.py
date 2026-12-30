@@ -205,7 +205,7 @@ def test_drawer_toggles_read_the_row_not_a_button_class(client):
     2026-08-04, so Immune could not be switched off and Confirm took two
     clicks. Discreet copies their shape, so all three are pinned."""
     js = script(client.get("/").text)
-    drawer = js[js.index("function drawer("):]
+    drawer = js[js.index("function drawer("):js.index("// ---- tab title")]
     assert "classList.contains('on')" not in drawer
     assert "verified:!cur" in drawer and "const cur=JSON.parse(tr.dataset.row).verified" in drawer
     assert "const next=!JSON.parse(tr.dataset.row).immune" in drawer

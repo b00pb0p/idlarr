@@ -453,7 +453,7 @@ def test_timezone_is_a_picker_not_free_text(page):
     must always be an option even if this build's tzdata does not list it —
     otherwise opening Settings silently reselects the first zone and Save
     changes every countdown."""
-    sel = re.search(r'<select id="setTz">(.*?)</select>', page, re.S)
+    sel = re.search(r'<select id="setTz"[^>]*>(.*?)</select>', page, re.S)
     assert sel, "timezone is not a <select>"
     body = sel.group(1)
     assert "<optgroup" in body, "a flat list of ~500 zones is a scroll, not a choice"
@@ -696,7 +696,7 @@ def test_signin_form_defaults_to_forms_when_nothing_is_configured(page):
     install, so filling in credentials and pressing Save posts method=none and
     silently changes nothing — on the one control that exists to stop the
     dashboard being open."""
-    sel = re.search(r'<select id="amm">(.*?)</select>', page, re.S).group(1)
+    sel = re.search(r'<select id="amm"[^>]*>(.*?)</select>', page, re.S).group(1)
     assert '<option value="forms" selected>' in sel
     assert '<option value="none" selected>' not in sel
 
@@ -704,7 +704,7 @@ def test_signin_form_defaults_to_forms_when_nothing_is_configured(page):
 def test_signin_form_keeps_the_configured_method_selected(client):
     client.post("/api/auth", json={"method": "basic", "username": "jared",
                                    "password": "correct-horse"})
-    sel = re.search(r'<select id="amm">(.*?)</select>',
+    sel = re.search(r'<select id="amm"[^>]*>(.*?)</select>',
                     client.get("/").text, re.S).group(1)
     assert '<option value="basic" selected>' in sel
 

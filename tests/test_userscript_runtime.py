@@ -268,3 +268,27 @@ def test_a_retry_that_is_also_too_early_does_not_schedule_another():
     ctx.eval("timeout()")                       # the retry, still inside the cooldown
     assert get(ctx, "kinds()") == []
     assert get(ctx, "timers.length") == 0, "the retry scheduled another retry"
+
+
+# --------------------------------------------------------- which site is this
+
+LOGOUT = "E('a', '', {text: 'Log out'});"
+
+
+@pytest.mark.parametrize("host,reports", [
+    ("alpha.example", "alpha"),
+    ("www.alpha.example", "alpha"),
+    ("notalpha.example", None),
+])
+def test_a_domain_that_only_ends_the_same_is_another_site(host, reports):
+    """As a substring, `alpha.example` matched `notalpha.example`, and a login
+    on one tracker reset the countdown of the other."""
+    ctx = boot(LOGOUT, host=host)
+    assert {b["tracker"] for b in get(ctx, "sent")} == ({reports} if reports else set())
+
+
+def test_the_most_specific_domain_wins(monkeypatch):
+    monkeypatch.setitem(globals(), "SRC", SRC.replace(
+        "{ host: 'beta.example', id: 'beta' }", "{ host: 'x.alpha.example', id: 'beta' }"))
+    ctx = boot(LOGOUT, host="x.alpha.example")
+    assert {b["tracker"] for b in get(ctx, "sent")} == {"beta"}

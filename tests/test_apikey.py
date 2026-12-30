@@ -203,7 +203,8 @@ def test_the_key_comparison_is_constant_time():
     this asserts the code path."""
     import inspect
     src = inspect.getsource(app.require_api_key)
-    assert "compare_digest" in src
+    assert "same_secret(sent, api_key())" in src
+    assert "compare_digest" in inspect.getsource(app.same_secret)
     assert "sent == " not in src and "== api_key()" not in src
 
 
@@ -250,7 +251,7 @@ def test_copy_still_reads_the_value_while_masked(cfg):
     """A masked input still exposes .value, which is why Copy keeps working
     hidden. If this ever moved to reading rendered text it would copy the dots.
     """
-    assert "writeText(apik.value)" in app.PAGE
+    assert "copyText(apik.value,done)" in app.PAGE
 
 
 def test_the_key_field_does_not_ask_a_password_manager_to_save_it(cfg):

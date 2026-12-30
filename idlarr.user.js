@@ -44,7 +44,7 @@
   // and only on a page the script could not read.
   const RECHECK = 30 * 1000;
 
-  // hostname substring -> { id, authSel? }
+  // domain (subdomains included) -> { id, authSel? }
   // `id` MUST equal the id in trackers.yml.
   // `authSel` overrides detection for sites the generic heuristic gets wrong.
   const SITES = [
@@ -58,7 +58,13 @@
   ];
 
   // ------------------------------------------------------------- detection
-  const site = SITES.find(s => location.hostname.includes(s.host));
+  // Whole domain labels, most specific first. As a plain substring,
+  // `bits.example` also matched `hdbits.example`, so with both configured a
+  // login on one was recorded against the other: a countdown reset for an
+  // account nobody had logged in to.
+  const site = SITES
+    .filter(s => location.hostname === s.host || location.hostname.endsWith('.' + s.host))
+    .sort((a, b) => b.host.length - a.host.length)[0];
   if (!site) return;
 
   // The selector comes from the SERVER, in the reply to every ping, and is

@@ -158,7 +158,7 @@ _cfg_cache = {"mtime": 0.0, "data": None}
 def host_from_url(url: str) -> str:
     """Bare hostname from a config `url`, minus any leading www.
 
-    The userscript matches `location.hostname.includes(host)`, so dropping
+    The userscript matches a host and its subdomains, so dropping
     `www.` is what makes one entry cover both the apex and the subdomain. A
     tracker whose login sits on a different domain from its browse pages needs
     an explicit `host:` in the config instead.
@@ -176,82 +176,89 @@ def load_config() -> dict:
     if _cfg_cache["data"] is None or mtime != _cfg_cache["mtime"]:
         with CONFIG_PATH.open() as fh:
             raw = yaml.safe_load(fh) or {}
-        defaults = raw.get("defaults", {}) or {}
-        trackers = []
-        for t in raw.get("trackers", []) or []:
-            merged = {**defaults, **t}
-            # 30, never 90. This only fires if BOTH the entry and the defaults
-            # block omit the key, which should never happen — but the value it
-            # falls back to has to err short. A tracker that silently got 90
-            # would be indistinguishable from the eight trackers legitimately
-            # set to 90, so the mistake would never be visible; and if its real
-            # policy were 30, the account would be pruned around day 30 while
-            # the first alert waited until day 76.
-            merged.setdefault("inactivity_days", 30)
-            merged.setdefault("alert_at_pct", 0.65)
-            merged.setdefault("name", merged["id"])
-            merged.setdefault("notes", "")
-            merged.setdefault("url", "")
-            merged.setdefault("verified", False)   # has the limit been confirmed?
-            # Donation, a high user class, or a permanent exemption can put an
-            # account outside inactivity pruning entirely. Such a tracker keeps
-            # its row (and its link, and the reason) but never alerts.
-            merged.setdefault("immune", False)
-            merged.setdefault("immune_reason", "")
-            # ISO date. Suppresses alerts until it passes, then evaluation
-            # returns to normal on its own — the point of a snooze over
-            # `immune` is that forgetting to undo it is not a silent failure.
-            merged.setdefault("snooze_until", "")
-            # The status page shows tracker software as its own column. It has
-            # always lived as the first word of `notes` ("Gazelle. Already lost
-            # once."), so derive it rather than making the user restate it. An
-            # explicit `software:` key wins if one is ever added.
-            if not merged.get("software"):
-                first = re.split(r"[.\s]", (merged.get("notes") or "").strip(), maxsplit=1)[0]
-                merged["software"] = KNOWN_SOFTWARE.get(first.lower(), "")
-            # `host` drives the generated userscript's @match lines and its
-            # SITES entry. Derived from `url` so nobody restates the domain,
-            # with an explicit `host:` override for the odd site whose login
-            # lives on a different domain from its browse pages.
-            if not merged.get("host"):
-                merged["host"] = host_from_url(merged.get("url", ""))
-            # Escape hatch for a site the logout heuristic cannot read at all
-            # (an SPA that renders its menu only on click). Any selector that
-            # exists ONLY when authenticated.
-            merged.setdefault("auth_sel", "")
-            # Discreet: kept out of anything that leaves the signed-in page
-            # (pushes, the heartbeat, the summary API) under `alias`, or a
-            # numbered "Private tracker" when there is none.
-            merged["discreet"] = bool(t.get("discreet", False))
-            merged.setdefault("alias", "")
-            trackers.append(merged)
-        _cfg_cache.update(
-            mtime=mtime,
-            data={
-                "trackers": trackers,
-                "timezone": defaults.get("timezone", "UTC"),
-                "check_hour": int(defaults.get("check_hour", 9)),
-                # 0 disables. Nothing watches the watchdog otherwise: if this
-                # container dies, the output is silence, which is
-                # indistinguishable from "nothing is due".
-                "alive_push_days": int(defaults.get("alive_push_days", 0)),
-                "alert_at_pct": float(defaults.get("alert_at_pct", 0.65)),
-                "backup_keep": int(defaults.get("backup_keep", 14)),
-                # Surfaced here or theme() never sees it: load_config() returns
-                # an explicit dict, so a key written into `defaults:` that is
-                # not listed simply does not exist downstream. Saving the theme
-                # worked and changed nothing on screen.
-                "theme": str(defaults.get("theme", DEFAULT_THEME)),
-                "status_url": str(defaults.get("status_url", "") or ""),
-                # A separate key from the per-tracker `discreet`, on purpose.
-                # Under one name the defaults block would merge into every
-                # tracker, and a tracker saved with `discreet: false` would
-                # then override the global switch: you would switch
-                # everything to discreet and one name would still go out.
-                "discreet_all": bool(defaults.get("discreet_all", False)),
-            },
-        )
+        _cfg_cache.update(mtime=mtime, data=build_config(raw))
     return _cfg_cache["data"]
+
+
+def build_config(raw: dict) -> dict:
+    """Parsed YAML to the shape the service runs on. Separate from
+    load_config() so POST /api/config can try a file BEFORE writing it: a
+    restore whose check_hour was not a number used to be written first and
+    fail second, after which every page load was a 500."""
+    defaults = raw.get("defaults", {}) or {}
+    trackers = []
+    for t in raw.get("trackers", []) or []:
+        merged = {**defaults, **t}
+        # 30, never 90. This only fires if BOTH the entry and the defaults
+        # block omit the key, which should never happen — but the value it
+        # falls back to has to err short. A tracker that silently got 90
+        # would be indistinguishable from the eight trackers legitimately
+        # set to 90, so the mistake would never be visible; and if its real
+        # policy were 30, the account would be pruned around day 30 while
+        # the first alert waited until day 76.
+        merged.setdefault("inactivity_days", 30)
+        merged.setdefault("alert_at_pct", 0.65)
+        merged.setdefault("name", merged["id"])
+        merged.setdefault("notes", "")
+        merged.setdefault("url", "")
+        merged.setdefault("verified", False)   # has the limit been confirmed?
+        # Donation, a high user class, or a permanent exemption can put an
+        # account outside inactivity pruning entirely. Such a tracker keeps
+        # its row (and its link, and the reason) but never alerts.
+        merged.setdefault("immune", False)
+        merged.setdefault("immune_reason", "")
+        # ISO date. Suppresses alerts until it passes, then evaluation
+        # returns to normal on its own — the point of a snooze over
+        # `immune` is that forgetting to undo it is not a silent failure.
+        merged.setdefault("snooze_until", "")
+        # The status page shows tracker software as its own column. It has
+        # always lived as the first word of `notes` ("Gazelle. Already lost
+        # once."), so derive it rather than making the user restate it. An
+        # explicit `software:` key wins if one is ever added.
+        if not merged.get("software"):
+            first = re.split(r"[.\s]", (merged.get("notes") or "").strip(), maxsplit=1)[0]
+            merged["software"] = KNOWN_SOFTWARE.get(first.lower(), "")
+        # `host` drives the generated userscript's @match lines and its
+        # SITES entry. Derived from `url` so nobody restates the domain,
+        # with an explicit `host:` override for the odd site whose login
+        # lives on a different domain from its browse pages.
+        if not merged.get("host"):
+            merged["host"] = host_from_url(merged.get("url", ""))
+        # location.hostname is always lowercase, so a capital here never matches.
+        merged["host"] = str(merged["host"]).strip().lower()
+        # Escape hatch for a site the logout heuristic cannot read at all
+        # (an SPA that renders its menu only on click). Any selector that
+        # exists ONLY when authenticated.
+        merged.setdefault("auth_sel", "")
+        # Discreet: kept out of anything that leaves the signed-in page
+        # (pushes, the heartbeat, the summary API) under `alias`, or a
+        # numbered "Private tracker" when there is none.
+        merged["discreet"] = bool(t.get("discreet", False))
+        merged.setdefault("alias", "")
+        trackers.append(merged)
+    return {
+        "trackers": trackers,
+        "timezone": defaults.get("timezone", "UTC"),
+        "check_hour": int(defaults.get("check_hour", 9)),
+        # 0 disables. Nothing watches the watchdog otherwise: if this
+        # container dies, the output is silence, which is
+        # indistinguishable from "nothing is due".
+        "alive_push_days": int(defaults.get("alive_push_days", 0)),
+        "alert_at_pct": float(defaults.get("alert_at_pct", 0.65)),
+        "backup_keep": int(defaults.get("backup_keep", 14)),
+        # Surfaced here or theme() never sees it: load_config() returns
+        # an explicit dict, so a key written into `defaults:` that is
+        # not listed simply does not exist downstream. Saving the theme
+        # worked and changed nothing on screen.
+        "theme": str(defaults.get("theme", DEFAULT_THEME)),
+        "status_url": str(defaults.get("status_url", "") or ""),
+        # A separate key from the per-tracker `discreet`, on purpose.
+        # Under one name the defaults block would merge into every
+        # tracker, and a tracker saved with `discreet: false` would
+        # then override the global switch: you would switch
+        # everything to discreet and one name would still go out.
+        "discreet_all": bool(defaults.get("discreet_all", False)),
+    }
 
 
 def local_tz() -> ZoneInfo:
@@ -263,6 +270,50 @@ def local_tz() -> ZoneInfo:
 _write_lock = threading.Lock()
 
 _ID_RE = re.compile(r"^(\s*)-\s+id:\s*['\"]?([A-Za-z0-9_-]+)['\"]?\s*$")
+
+
+# Strict, because a host lands in a line of the generated userscript's header.
+HOST_OK = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)+")
+
+_VALUE_COMMENT = re.compile(
+    r"""\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^#"'\s](?:(?!\s+\#).)*)?(\s+\#.*)?$""")
+
+
+def _reparse(text: str) -> dict:
+    """The check every writer makes on its own output. YAMLError is not a
+    ValueError, so raised bare it skipped the callers' "config write refused"
+    and came out as a 500 with no reason."""
+    try:
+        return yaml.safe_load(text) or {}
+    except yaml.YAMLError as exc:
+        raise ValueError(f"refusing write: the result is not valid YAML: {exc}") from exc
+
+
+def _replace_value(lines: list[str], i: int, key: str, value: str) -> int:
+    """Set `key` on line i. Returns how many continuation lines went with it.
+
+    Keeps a trailing `# comment`: those are the "seeding exempts you" notes the
+    line edit exists to protect, and rewriting the whole line dropped them. A
+    folded or multi-line value has to go entirely, or its leftovers make the
+    file unparseable.
+    """
+    line = lines[i].rstrip("\n")
+    pad = line[:len(line) - len(line.lstrip())]
+    rest = line.split(":", 1)[1]
+    m = _VALUE_COMMENT.match(rest)
+    lines[i] = f"{pad}{key}: {value}{(m.group(1) or '') if m else ''}\n"
+    block = rest.strip()[:1] in ("|", ">")
+    j = last = i + 1
+    while j < len(lines):
+        ln = lines[j]
+        if ln.strip():
+            deeper = len(ln) - len(ln.lstrip()) > len(pad)
+            if not deeper or (ln.lstrip().startswith("#") and not block):
+                break
+            last = j + 1
+        j += 1
+    del lines[i + 1:last]
+    return last - (i + 1)
 
 
 def _block_bounds(lines: list[str], tracker_id: str) -> tuple[int, int, str]:
@@ -339,7 +390,7 @@ def save_tracker_fields(tracker_id: str, inactivity_days: int | None = None,
                     continue
                 m = pat.match(lines[i])
                 if m:
-                    lines[i] = f"{m.group(1)}{key}: {value}\n"
+                    end -= _replace_value(lines, i, key, value)
                     return
             # absent — insert directly under the id line
             lines.insert(start + 1, f"{field_indent}{key}: {value}\n")
@@ -385,7 +436,7 @@ def save_tracker_fields(tracker_id: str, inactivity_days: int | None = None,
         # the service refuses to start (FileNotFoundError's sibling), and the
         # user finds out via a missed alert.
         before = yaml.safe_load(original) or {}
-        after = yaml.safe_load(candidate) or {}
+        after = _reparse(candidate)
         n_before = len(before.get("trackers") or [])
         n_after = len(after.get("trackers") or [])
         if n_after != n_before:
@@ -497,14 +548,14 @@ def save_default_field(key: str, value) -> None:
                 continue
             m = pat.match(lines[i])
             if m:
-                lines[i] = f"{m.group(1)}{key}: {rendered}\n"
+                _replace_value(lines, i, key, rendered)
                 break
         else:
             lines.insert(start + 1, f"  {key}: {rendered}\n")
 
         candidate = "".join(lines)
         before = yaml.safe_load(original) or {}
-        after = yaml.safe_load(candidate) or {}
+        after = _reparse(candidate)
         if (after.get("defaults") or {}).get(key) != value:
             raise ValueError(f"refusing write: {key} did not take")
         if (before.get("trackers") or []) != (after.get("trackers") or []):
@@ -563,7 +614,7 @@ def add_tracker(entry: dict) -> None:
         lines[end:end] = block
         candidate = "".join(lines)
 
-        after = yaml.safe_load(candidate) or {}
+        after = _reparse(candidate)
         n_before, n_after = len(existing), len(after.get("trackers") or [])
         if n_after != n_before + 1:
             raise ValueError(f"refusing write: tracker count {n_before} -> {n_after}")
@@ -596,7 +647,17 @@ def remove_tracker(tracker_id: str) -> None:
         original = CONFIG_PATH.read_text()
         lines = original.splitlines(keepends=True)
         before = yaml.safe_load(original) or {}
-        start, end, _ = _block_bounds(lines, tracker_id)
+        start, end, indent = _block_bounds(lines, tracker_id)
+        # A comment at list level above the NEXT entry is about that entry (or
+        # is a section heading), not about the one being removed.
+        keep = end
+        while keep > start + 1 and (
+                not lines[keep - 1].strip()
+                or (lines[keep - 1].lstrip().startswith("#")
+                    and len(lines[keep - 1]) - len(lines[keep - 1].lstrip()) <= len(indent))):
+            keep -= 1
+        if any(ln.strip() for ln in lines[keep:end]):
+            end = keep
         # Absorb one preceding blank line so removals don't leave a growing
         # gap where trackers used to be.
         if start > 0 and not lines[start - 1].strip():
@@ -604,7 +665,7 @@ def remove_tracker(tracker_id: str) -> None:
         del lines[start:end]
         candidate = "".join(lines)
 
-        after = yaml.safe_load(candidate) or {}
+        after = _reparse(candidate)
         n_before = len(before.get("trackers") or [])
         n_after = len(after.get("trackers") or [])
         if n_after != n_before - 1:
@@ -867,9 +928,8 @@ def set_state(k: str, v: str) -> None:
 
 
 def del_state(k: str) -> None:
-    """Remove a key. The only caller is the veto marker, which is a DIAGNOSTIC:
-    unlike everything else in `state` it describes a condition that can stop
-    being true, so it is the one thing here with any business disappearing."""
+    """Remove a key. For records of a condition that can stop being true:
+    veto, blind, mute and alerted. Never for a credential or a counter."""
     with db() as conn:
         conn.execute("DELETE FROM state WHERE k=?", (k,))
 
@@ -927,6 +987,13 @@ def verify_password(pw: str, encoded: str) -> bool:
         return False
 
 
+def same_secret(sent: str, want: str) -> bool:
+    """Constant-time, on BYTES. compare_digest raises TypeError on a non-ASCII
+    str, which turned a garbage token into a 500 instead of a 401."""
+    return hmac.compare_digest(sent.encode("utf-8", "replace"),
+                               want.encode("utf-8", "replace"))
+
+
 def session_secret() -> bytes:
     """Stored, not derived from IDLARR_TOKEN. Two reasons: rotating the API
     token should not sign every browser out, and rotating THIS row is what
@@ -951,7 +1018,7 @@ def read_session(cookie: str | None) -> str | None:
         return None
     raw, _, sig = cookie.rpartition(".")
     expected = hmac.new(session_secret(), raw.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(sig, expected):
+    if not same_secret(sig, expected):
         return None
     try:
         data = json.loads(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))
@@ -1058,7 +1125,7 @@ def require_api_key(request: Request) -> None:
     writes, so a leaked dashboard key cannot mark a tracker seen.
     """
     sent = request.headers.get("x-api-key") or request.query_params.get("apikey") or ""
-    if sent and hmac.compare_digest(sent, api_key()):
+    if sent and same_secret(sent, api_key()):
         return
     if authed(request):
         return
@@ -1759,8 +1826,10 @@ async def notify(rows: list[dict], held: int = 0) -> bool:
         # Apprise is synchronous; a slow provider must not stall the scheduler.
         ok, reason = await asyncio.to_thread(
             dispatch, payload["title"], payload["body"], payload["priority"])
-        n = payload["body"].count("\n") + 1
-        print(f"[notify] {'sent' if ok else 'FAILED'} ({n} line(s))"
+        # Counted from the rows. Counting lines of the body included the blank
+        # line and the link under them, so one tracker was logged as three.
+        n = sum(1 for r in rows if r["priority"])
+        print(f"[notify] {'sent' if ok else 'FAILED'} ({n} tracker(s))"
               + ("" if ok else f": {reason}"))
         note_activity("alert", ok,
                       (f"{n} tracker(s)" + (f", {held} repeat(s) held back" if held else ""))
@@ -2098,7 +2167,7 @@ def require_token(auth: str | None) -> None:
     # timing oracle for the one token that gates forging auth events — the core
     # threat this service exists to prevent. The userscript route already used
     # compare_digest; this makes /ping match it.
-    if not hmac.compare_digest(auth or "", f"Bearer {token}"):
+    if not same_secret(auth or "", f"Bearer {token}"):
         raise HTTPException(status_code=401, detail="bad token")
 
 
@@ -2122,6 +2191,9 @@ async def ping(payload: dict = Body(...), authorization: str | None = Header(def
 
     by_id = {t["id"]: t for t in load_config()["trackers"]}
     known = set(by_id)
+    # A hand-written `id: BTN` is served to the script as BTN, and lowercasing
+    # only this side of it made every one of its pings a 404.
+    tid = next((k for k in known if k.lower() == tid), tid)
 
     def pong(**extra) -> dict:
         """Every answer to a known tracker carries its selector.
@@ -2321,7 +2393,12 @@ async def set_limit(tracker_id: str, payload: dict = Body(...)):
             # A year is already far beyond any vacation mode. Longer than that
             # you want `immune`, which says so on the row instead of hiding a
             # countdown behind a date nobody will revisit.
-            if until > date.today() + timedelta(days=365):
+            # An expired snooze is ignored, so accepting one here meant the page
+            # said "no alerts until then" about a tracker still alerting.
+            today = datetime.now(local_tz()).date()
+            if until < today:
+                raise HTTPException(400, "that date has passed: pick today or later")
+            if until > today + timedelta(days=365):
                 raise HTTPException(400, "snooze cannot exceed a year: use immune instead")
             snooze = until.isoformat()
 
@@ -2367,6 +2444,15 @@ async def set_limit(tracker_id: str, payload: dict = Body(...)):
                     400, f"that URL is on {want}, but this tracker is "
                          f"{entry['host']}.")
 
+    # With no `host:` of its own a tracker derives it from the url, so editing
+    # the url moved it too: blanking the link dropped the tracker out of the
+    # userscript, and linking to forum.x.org stopped it covering x.org. Written
+    # out, the coverage stays put whatever the link does.
+    host = None
+    if url is not None:
+        host = next(t for t in load_config()["trackers"]
+                    if t["id"] == tracker_id).get("host") or None
+
     auth_sel = payload.get("auth_sel")
     if auth_sel is not None:
         auth_sel = str(auth_sel).strip()
@@ -2391,7 +2477,7 @@ async def set_limit(tracker_id: str, payload: dict = Body(...)):
 
     try:
         save_tracker_fields(tracker_id, days, verified, immune, immune_reason,
-                            notes, snooze, pct, url, auth_sel, discreet, alias)
+                            notes, snooze, pct, url, auth_sel, discreet, alias, host)
     except (KeyError, ValueError) as exc:
         raise HTTPException(500, f"config write refused: {exc}")
     if auth_sel is not None:
@@ -2422,8 +2508,7 @@ async def move_site(tracker_id: str, payload: dict = Body(...)):
     if not re.match(r"^https?://", url, re.I):
         raise HTTPException(400, "url must start with http:// or https://")
     url, host = browsable(url, host_from_url(url))
-    # Strict, because this lands in a line of the generated script's header.
-    if not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", host):
+    if not HOST_OK.fullmatch(host):
         raise HTTPException(400, "that URL has no usable domain in it")
     # Two rows on one site split one account's history between them.
     clash = next((t for t in trackers if t["id"] != tracker_id
@@ -2586,6 +2671,11 @@ async def upload_config(payload: dict = Body(...)):
     if not isinstance(doc, dict):
         raise HTTPException(400, "top level must be a mapping with a `trackers:` key")
 
+    defaults = doc.get("defaults")
+    if defaults is not None and not isinstance(defaults, dict):
+        raise HTTPException(400, "`defaults:` must be a mapping")
+    defaults = defaults or {}
+
     trackers = doc.get("trackers")
     if trackers is None:
         trackers = []
@@ -2602,7 +2692,7 @@ async def upload_config(payload: dict = Body(...)):
         if tid in seen:
             raise HTTPException(400, f"duplicate tracker id: {tid!r}")
         seen.add(tid)
-        days = t.get("inactivity_days", (doc.get("defaults") or {}).get("inactivity_days", 30))
+        days = t.get("inactivity_days", defaults.get("inactivity_days", 30))
         try:
             days = int(days)
         except (TypeError, ValueError):
@@ -2610,12 +2700,26 @@ async def upload_config(payload: dict = Body(...)):
         if not 1 <= days <= 3650:
             raise HTTPException(400, f"{tid}: inactivity_days must be 1-3650")
 
-    tz = (doc.get("defaults") or {}).get("timezone")
+    tz = defaults.get("timezone")
     if tz is not None:
         try:
             ZoneInfo(str(tz))
         except Exception:
             raise HTTPException(400, f"defaults.timezone: '{tz}' is not a known timezone")
+
+    # Run the file through the code that will read it, BEFORE writing it.
+    try:
+        cfg = build_config(doc)
+        for t in cfg["trackers"]:
+            float(t["alert_at_pct"])
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise HTTPException(400, f"a setting in that file is not usable: {exc}")
+    # An hour that never comes parses fine and silently ends the daily check.
+    if not 0 <= cfg["check_hour"] <= 23:
+        raise HTTPException(400, "defaults.check_hour must be between 0 and 23")
+    for t in cfg["trackers"]:
+        if t["host"] and not HOST_OK.fullmatch(t["host"]):
+            raise HTTPException(400, f"{t['id']}: '{t['host']}' is not a usable host")
 
     before = len(load_config()["trackers"])
     stamp = datetime.now(local_tz()).strftime("%Y%m%d-%H%M%S")
@@ -2711,8 +2815,9 @@ async def update_settings(payload: dict = Body(...)):
     surl = payload.get("status_url")
     if surl is not None:
         surl = str(surl).strip()
-        if surl and not re.match(r"^https?://", surl, re.I):
-            raise HTTPException(400, "status_url must start with http:// or https://")
+        if surl and not re.match(r"^https?://\S+$", surl, re.I):
+            raise HTTPException(400, "status_url must start with http:// or https:// "
+                                     "and contain no spaces")
         changed["status_url"] = surl.rstrip("/")
 
     disc = payload.get("discreet_all")
@@ -2774,11 +2879,25 @@ async def create_tracker(payload: dict = Body(...)):
         raise HTTPException(400, "inactivity_days must be between 1 and 3650")
 
     host = str(payload.get("host", "")).strip().lower() or host_from_url(url)
+    if host and not HOST_OK.fullmatch(host):
+        raise HTTPException(400, f"'{host}' is not a usable domain")
+    # Same rule as import and move: two rows on one site split one account's
+    # login history, and the script can only ever report to one of them.
+    clash = next((t for t in load_config()["trackers"]
+                  if same_site(host, t.get("host", ""))), None)
+    if clash:
+        raise HTTPException(409, f"{host} is already tracked as {clash['name']}")
+    auth_sel = str(payload.get("auth_sel", "")).strip()
+    if auth_sel:
+        try:
+            auth_sel = valid_selector(auth_sel)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
     entry = {
         "id": tid, "name": name, "url": url, "host": host,
         "inactivity_days": days, "verified": bool(payload.get("verified")),
         "notes": str(payload.get("notes", "")).strip()[:500],
-        "auth_sel": str(payload.get("auth_sel", "")).strip()[:200],
+        "auth_sel": auth_sel,
     }
     try:
         add_tracker(entry)
@@ -2850,6 +2969,7 @@ def browsable(url: str, host: str) -> tuple[str, str]:
 
 
 def _fetch_json(url: str, headers: dict) -> list:
+    import http.client
     import urllib.error
     import urllib.parse
     import urllib.request
@@ -2872,6 +2992,13 @@ def _fetch_json(url: str, headers: dict) -> list:
         # happen, so it is not a rare path.
         raise ValueError(f"{url.split('?')[0]} did not answer within "
                          f"{IMPORT_TIMEOUT}s") from exc
+    except (OSError, http.client.HTTPException) as exc:
+        # A connection dropped mid-answer, or an answer that is not HTTP at all,
+        # which is what http:// against an https port gives. Neither is a
+        # URLError, so both came out as a bare 500.
+        raise ValueError(f"{url.split('?')[0]} did not answer like a web server "
+                         f"({type(exc).__name__}): check http or https, and the "
+                         f"port") from exc
     except (ValueError, TypeError) as exc:
         raise ValueError(f"{url.split('?')[0]} did not return JSON: {exc}") from exc
 
@@ -3367,7 +3494,7 @@ async def userscript(request: Request, token: str = ""):
     not a widening — with no login configured, /api/mark already grants a
     stranger strictly more than the token does.
     """
-    if not (hmac.compare_digest(token, get_token()) or authed(request)):
+    if not (same_secret(token, get_token()) or authed(request)):
         raise HTTPException(401, "pass ?token=<IDLARR_TOKEN> or sign in first")
     if not status_url():
         raise HTTPException(
@@ -3400,13 +3527,13 @@ DEFAULT_THEME = "slate"
 
 THEMES: dict[str, dict[str, str]] = {
     "slate": {
-        "label": "Slate",
+        "label": "Slate", "scheme": "dark",
         "bg": "#0e1116", "head": "#151a21", "drawer": "#1a2029",
         "line": "#232b36", "line2": "#334050",
         "fg": "#e6ebf2", "dim": "#8b97a8", "dim2": "#b9c4d1",
         "ok": "#4ade80", "due": "#fbbf24", "warn": "#fb923c",
         "critical": "#f87171", "expired": "#fb7185",
-        "immune": "#a5b4fc", "session": "#38bdf8", "unknown": "#4b5563",
+        "immune": "#a5b4fc", "session": "#38bdf8", "unknown": "#838a94",
         "accent": "#60a5fa", "snoozed": "#c084fc",
         "sig": "#60a5fa", "sigdim": "#1e3a5f",
         "glow": "rgba(96,165,250,.06)", "glow2": "rgba(96,165,250,.12)",
@@ -3416,13 +3543,13 @@ THEMES: dict[str, dict[str, str]] = {
         "bad": "#f87171",
     },
     "vitals": {
-        "label": "Vitals",
+        "label": "Vitals", "scheme": "dark",
         "bg": "#0a0e0d", "head": "#0f1614", "drawer": "#131d1a",
         "line": "#1d2a26", "line2": "#284039",
         "fg": "#eaf6f2", "dim": "#93aaa4", "dim2": "#c2d5d0",
         "ok": "#2fe6a6", "due": "#ffe066", "warn": "#ffab45",
         "critical": "#ff6b5e", "expired": "#ff4d7d",
-        "immune": "#8f9bd6", "session": "#4fd3ff", "unknown": "#4b5f5a",
+        "immune": "#8f9bd6", "session": "#4fd3ff", "unknown": "#7b8985",
         "accent": "#2fe6a6", "snoozed": "#b58be0",
         "sig": "#2fe6a6", "sigdim": "#1c6d54",
         "glow": "rgba(47,230,166,.06)", "glow2": "rgba(47,230,166,.11)",
@@ -3432,13 +3559,13 @@ THEMES: dict[str, dict[str, str]] = {
         "bad": "#ff6b5e",
     },
     "paper": {
-        "label": "Paper",
+        "label": "Paper", "scheme": "light",
         "bg": "#f6f3ec", "head": "#fffdf8", "drawer": "#efebe1",
         "line": "#e3ddcf", "line2": "#cec6b2",
         "fg": "#1b1915", "dim": "#6d685c", "dim2": "#3c3830",
         "ok": "#0b7a52", "due": "#8a6800", "warn": "#b1550a",
         "critical": "#b32619", "expired": "#980f39",
-        "immune": "#414ca0", "session": "#0a6289", "unknown": "#a8a294",
+        "immune": "#414ca0", "session": "#0a6289", "unknown": "#6c685e",
         "accent": "#0b7a52", "snoozed": "#63368f",
         "sig": "#0b7a52", "sigdim": "#a9d6c3",
         "glow": "rgba(11,122,82,.05)", "glow2": "rgba(11,122,82,.10)",
@@ -3448,13 +3575,13 @@ THEMES: dict[str, dict[str, str]] = {
         "bad": "#b32619",
     },
     "nocturne": {
-        "label": "Nocturne",
+        "label": "Nocturne", "scheme": "dark",
         "bg": "#0d0b16", "head": "#141122", "drawer": "#1a1730",
         "line": "#241f3d", "line2": "#382f5c",
         "fg": "#e9e5f7", "dim": "#948dba", "dim2": "#c3bcdf",
         "ok": "#5eead4", "due": "#fde68a", "warn": "#fdba74",
         "critical": "#fda4af", "expired": "#f472b6",
-        "immune": "#818cf8", "session": "#7dd3fc", "unknown": "#4a4266",
+        "immune": "#818cf8", "session": "#7dd3fc", "unknown": "#86819a",
         "accent": "#a78bfa", "snoozed": "#e879f9",
         "sig": "#a78bfa", "sigdim": "#4c3b7a",
         "glow": "rgba(167,139,250,.07)", "glow2": "rgba(167,139,250,.13)",
@@ -3464,13 +3591,13 @@ THEMES: dict[str, dict[str, str]] = {
         "bad": "#fda4af",
     },
     "contrast": {
-        "label": "Contrast",
+        "label": "Contrast", "scheme": "dark",
         "bg": "#000000", "head": "#0b0b0b", "drawer": "#111111",
         "line": "#242424", "line2": "#3d3d3d",
         "fg": "#ffffff", "dim": "#a3a3a3", "dim2": "#dcdcdc",
         "ok": "#00e676", "due": "#ffea00", "warn": "#ff9100",
         "critical": "#ff3d00", "expired": "#ff1744",
-        "immune": "#7c4dff", "session": "#00b0ff", "unknown": "#666666",
+        "immune": "#8c63ff", "session": "#00b0ff", "unknown": "#7e7e7e",
         "accent": "#00e676", "snoozed": "#e040fb",
         "sig": "#00e676", "sigdim": "#00522a",
         "glow": "rgba(0,0,0,0)", "glow2": "rgba(0,230,118,.14)",
@@ -3528,6 +3655,7 @@ LOGIN_PAGE = """<!doctype html>
       /* Written at render time, same as the status page: the login screen is
          the first thing a themed install shows. */
       __THEME__
+      color-scheme:var(--scheme);
       --disp:'Bricolage Grotesque',system-ui,sans-serif;
    --mono:'Martian Mono',ui-monospace,monospace;
    --body:'Familjen Grotesk',system-ui,sans-serif}
@@ -3875,7 +4003,7 @@ async def test_notify(request: Request,
     instead of swallowing it.
     """
     tok = get_token()
-    if not (tok and hmac.compare_digest(authorization or "", f"Bearer {tok}")) \
+    if not (tok and same_secret(authorization or "", f"Bearer {tok}")) \
             and not authed(request):
         raise HTTPException(401, "bad token")
     if not notify_urls():
@@ -3923,6 +4051,7 @@ PAGE = """<!doctype html>
     --btn:97px;
     /* Three faces, three jobs: names carry weight, numbers stay tabular, and
        everything else has to read at 9px. Mixing them was the point. */
+    color-scheme:var(--scheme);
     --disp:'Bricolage Grotesque',system-ui,sans-serif;
     --mono:'Martian Mono',ui-monospace,monospace;
     --body:'Familjen Grotesk',system-ui,sans-serif;
@@ -3967,6 +4096,8 @@ PAGE = """<!doctype html>
   .legend{display:grid;grid-template-columns:repeat(10,1fr);gap:1px;margin:22px 0 0;
     background:var(--line);border:1px solid var(--line);border-radius:10px;overflow:hidden}
   .legend div{min-width:0;padding:13px 14px;background:var(--head)}
+  /* Ten labels need about 1000px; below that they were cut mid-word. */
+  @media(max-width:1000px){.legend{grid-template-columns:repeat(5,1fr)}}
   .legend .tot{--c:var(--fg);background:var(--drawer)}
   /* A healthy install is nine zeros and one number. At full strength a red 0
      under EXPIRED reads as an alarm; dimmed, color only appears where
@@ -4000,6 +4131,10 @@ PAGE = """<!doctype html>
     color:var(--dim);text-align:center;padding:0;font-weight:600;
     cursor:pointer;user-select:none;white-space:nowrap;min-width:0}
   thead th:hover{color:var(--fg)}
+  /* A real button, so sorting works from the keyboard. It must look like the
+     heading it sits in, not like the button{} rule below. */
+  thead th button{font:inherit;letter-spacing:inherit;text-transform:inherit;
+    color:inherit;border:0;border-radius:3px;padding:0}
   /* `elapsed` is centered over its BAR, which starts 45px in, not over the
      whole column — otherwise it sits noticeably left of what it names. */
   thead th.mid{padding-left:45px}
@@ -4018,6 +4153,9 @@ PAGE = """<!doctype html>
   tbody tr.row.flash{animation:fl .9s ease}
   @keyframes fl{0%,100%{background:var(--head)}18%{background:var(--glow2)}}
   td{padding:0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  /* Both paint past their own box: the dot's glow, and the tail of the y in
+     "days left" at line-height 1. Clipped, the glow was a hard rectangle. */
+  td.s,td.n{overflow:visible}
   td.s::after{content:'';display:block;width:8px;height:8px;border-radius:50%;
     background:var(--c);box-shadow:0 0 12px var(--c)}
   td.nm{line-height:1.2}
@@ -4140,6 +4278,7 @@ PAGE = """<!doctype html>
   .ask code{font-family:var(--mono);font-size:10.5px;color:var(--fg);background:var(--bg);
     border:1px solid var(--line2);border-radius:5px;padding:2px 6px}
   .ask a{color:var(--accent)}
+  .msg .lk{display:flex;margin-top:9px}
   .msg.bad{color:var(--critical)} .msg.good{color:var(--ok)} .msg.warn{color:var(--due)}
   /* Controls are sized to their CONTENT and share a left edge. Stretching
      each one to the column width put a three-digit day count in a 200px box. */
@@ -4151,6 +4290,7 @@ PAGE = """<!doctype html>
   /* Controls pin to the right edge and share it; the hint floats left so a
      three-digit day count and a date picker still line up. */
   .a2 .c{flex:1;min-width:0;display:flex;align-items:center;justify-content:flex-end;gap:6px}
+  .a2 .acts{flex-wrap:wrap}
   .a2 .c input,.a2 .c select{background:var(--bg);border:1px solid var(--line2);
     border-radius:7px;color:var(--fg);padding:6px 9px;font-family:var(--mono);
     font-weight:500;font-size:12.5px}
@@ -4533,10 +4673,10 @@ __BANNER__
 
 <table>
 <thead><tr><th class="nos"></th>
-<th data-k="nm" data-t="s">tracker</th>
-<th data-k="st" data-t="n">state</th>
-<th data-k="left" data-t="n">left</th>
-<th data-k="el" data-t="n" class="mid">elapsed</th></tr></thead>
+<th data-k="nm" data-t="s"><button>tracker</button></th>
+<th data-k="st" data-t="n" data-dir="asc" aria-sort="ascending"><button>state</button></th>
+<th data-k="left" data-t="n"><button>left</button></th>
+<th data-k="el" data-t="n" class="mid"><button>elapsed</button></th></tr></thead>
 <tbody>__ROWS__</tbody></table>
 <div class="nomatch" id="nomatch">No trackers match. <button class="lk" id="qclear">Show all</button></div>
 
@@ -4547,15 +4687,15 @@ __BANNER__
   <div class="fr"><em>Click a count</em>to show only that state, again or the total to show all</div>
   <div class="fr"><em>/</em>jumps to the search box, Esc clears it</div>
   <div class="fr"><em>&#9998;</em>last auth was marked by hand, not observed by the userscript</div>
-  <div class="fr"><em>Countdowns</em>run on <b>auth</b> events only &mdash; a visit while logged
-    out does not reset one. No request is ever made to a tracker.</div>
+  <div class="fr"><em>Countdowns</em><span>run on <b>auth</b> events only. A visit while logged
+    out does not reset one. No request is ever made to a tracker.</span></div>
 </div>
 </div>
 
 __SHEET__
 
-<div class="modal" id="tm"><div class="box">
-  <h3>Add tracker</h3>
+<div class="modal" id="tm"><div class="box" role="dialog" aria-modal="true" aria-labelledby="tmh">
+  <h3 id="tmh">Add tracker</h3>
   <p class="hint">The limit starts at 30 days and stays <b>unconfirmed</b> until
   you read that tracker's own rules page. A limit set too high is the one that
   loses the account, so this errs short on purpose.</p>
@@ -4620,6 +4760,20 @@ __SHEET__
    return out;
  }
 
+ // The strip counts the rows on the page, so an edit that moves a tracker moves
+ // its number too. A cell gains or loses its filter handle with its first or
+ // last tracker, except the one being filtered on, or you could not undo it.
+ function recount(){
+   const n={};tb.querySelectorAll('tr.row').forEach(r=>{n[r.dataset.state]=(n[r.dataset.state]||0)+1;});
+   legendEl.querySelectorAll('[data-s]').forEach(c=>{
+     const k=c.dataset.s,v=n[k]||0;c.querySelector('b').textContent=v;
+     c.classList.toggle('zero',!v);
+     if(v){c.dataset.f=k;c.tabIndex=0;c.setAttribute('role','button');
+       c.setAttribute('aria-pressed',fstate===k);c.title='Show only '+(SLBL[k]||k);}
+     else if(fstate!==k){delete c.dataset.f;
+       ['role','tabindex','aria-pressed','title'].forEach(a=>c.removeAttribute(a));}});
+ }
+
  function paint(tr,d){
    tr.style.setProperty('--c','var(--'+d.state+')');
    tr.dataset.st=RANK[d.state]; tr.dataset.state=d.state;
@@ -4652,7 +4806,7 @@ __SHEET__
    tr.querySelector('.elm').textContent=ago(d.days_since)+' \\u00b7 '+d.inactivity_days+'d';
    const p=d.days_since===null?0:Math.min(100,Math.max(3,(1-d.days_left/d.inactivity_days)*100));
    tr.querySelector('.meter i').style.setProperty('--p',(d.immune?0:p).toFixed(0)+'%');
-   tr.querySelector('.meter').classList.toggle('none',!!d.immune);
+   tr.querySelector('.meter').classList.toggle('none',!!d.immune||d.state==='snoozed');
    const q=tr.querySelector('.q');
    if(q)q.style.display=(d.verified||d.immune)?'none':'';
    // Both of these are derived from `notes`, and editing notes in the drawer
@@ -4677,9 +4831,15 @@ __SHEET__
      nm.insertBefore(el, nm.querySelector('.m2'));
    }
    if(had&&!has)had.remove();
+   const hand=nm.querySelector('i');
+   if(hand&&d.auth_source!=='manual')hand.remove();
+   if(!hand&&d.auth_source==='manual'){const i=document.createElement('i');
+     i.title='last auth was marked by hand';i.textContent='\u270e';
+     nm.firstElementChild.after(i);}
    const mark=nm.querySelector('.note');
    if(mark)mark.title=d.notes||'';
    tr.classList.remove('flash');void tr.offsetWidth;tr.classList.add('flash');
+   recount();
    retitle([...tb.querySelectorAll('tr.row')].map(r=>JSON.parse(r.dataset.row)));
  }
 
@@ -4725,13 +4885,13 @@ __SHEET__
    el.innerHTML='<td colspan="5">'+ask+'<div class="d" style="--c:var(--'+d.state+')">'
     +'<div><div class="dh">controls</div><div class="a2">'
     +'<div class="r"><label>Limit</label><div class="c">'
-    +'<input class="lim w-num" type="text" inputmode="numeric" value="'
+    +'<input class="lim w-num" aria-label="Inactivity limit in days" type="text" inputmode="numeric" value="'
     +d.inactivity_days+'"'+(imm?' disabled':'')+'><em>days</em></div></div>'
     +'<div class="r"><label>Alert at</label><div class="c">'
-    +'<select class="pct w-num">'+pctOpts(d.alert_at_pct||0.65)+'</select>'
+    +'<select class="pct w-num" aria-label="Alert at percent of the limit">'+pctOpts(d.alert_at_pct||0.65)+'</select>'
     +'<em>of the limit before <b>due</b> fires</em></div></div>'
     +'<div class="r"><label>Snooze</label><div class="c">'
-    +'<input class="snz w-date" type="date" value="'+hesc(d.snooze_until||'')+'">'
+    +'<input class="snz w-date" aria-label="Snooze until" type="date" value="'+hesc(d.snooze_until||'')+'">'
     +'<button class="lk mini snzclr"'+(d.snooze_until?'':' style="display:none"')
     +'>Clear</button></div></div>'
     // Editable because a row whose URL points at a page that cannot record an
@@ -4739,19 +4899,19 @@ __SHEET__
     // countdown never resets. The warning glyph tells you to change it, so the
     // change has to be possible from the same screen.
     +'<div class="r"><label>Link</label><div class="c">'
-    +'<input class="url w-grow" value="'+hesc(d.url||'')
+    +'<input class="url w-grow" aria-label="Link" value="'+hesc(d.url||'')
     +'" placeholder="https://tracker.example/browse.php"></div></div>'
     // Blank is the normal case and means the generic heuristic. This is the
     // override for a site with no sign-out control in the page at all, which
     // used to be settable only when a tracker was first added or by editing
     // trackers.yml by hand.
     +'<div class="r"><label>Detect</label><div class="c">'
-    +'<input class="sel w-grow" value="'+hesc(d.auth_sel||'')
+    +'<input class="sel w-grow" aria-label="Signed-in element, a CSS selector" value="'+hesc(d.auth_sel||'')
     +'" placeholder="automatic" title="Leave blank unless this site has no '
     +'sign-out control. Otherwise: a CSS selector for something only a signed-in '
     +'member sees."></div></div>'
     +'<div class="r"><label>Notes</label><div class="c">'
-    +'<input class="nts w-grow" value="'+hesc(d.notes||'')
+    +'<input class="nts w-grow" aria-label="Notes" value="'+hesc(d.notes||'')
     +'" placeholder="first word sets the software column"></div></div>'
     +'<div class="r"><label>State</label><div class="c">'
     +'<button class="lk chk'+(d.verified?' pri':'')+'"'+(imm?' disabled':'')+'>'
@@ -4759,7 +4919,7 @@ __SHEET__
     +'<button class="lk imm'+(imm?' pri':'')+'">'+(imm?'● Immune':'Immune')+'</button>'
     +'</div></div>'
     +(imm?'<div class="r"><label>Reason</label><div class="c">'
-      +'<input class="rsn w-grow" value="'+hesc(d.immune_reason||'')
+      +'<input class="rsn w-grow" aria-label="Reason for immunity" value="'+hesc(d.immune_reason||'')
       +'" placeholder="why immune? e.g. donated, elite class"></div></div>':'')
     // Discreet keeps the name and link out of pushes, the heartbeat and the
     // summary API. `shown_as` is set whenever it is in effect, including when
@@ -4771,10 +4931,10 @@ __SHEET__
       :' title="Keep this name and link out of notifications and the summary API"')
     +'>'+(d.shown_as?'\u25cf On':'Off')+'</button></div></div>'
     +(d.shown_as?'<div class="r"><label>Shown as</label><div class="c">'
-      +'<input class="als w-grow" maxlength="40" value="'+hesc(d.alias||'')
+      +'<input class="als w-grow" aria-label="Shown as" maxlength="40" value="'+hesc(d.alias||'')
       +'" placeholder="'+hesc(d.shown_as)+'" title="The name used in notifications '
       +'and the summary API. Blank uses the placeholder."></div></div>':'')
-    +'<div class="r"><label>Actions</label><div class="c">'
+    +'<div class="r"><label>Actions</label><div class="c acts">'
     // Only on a tracker that alerts, or one already muted: there is nothing
     // to silence on an `ok` row.
     +((d.alerting||d.muted)?'<button class="lk mute'+(d.muted?' pri':'')+'">'
@@ -4782,20 +4942,26 @@ __SHEET__
     +'<button class="lk seen">Seen</button>'
     +'<button class="lk undo">Undo</button>'
     +'<button class="lk del">Remove</button></div></div>'
-    +'</div><div class="msg"></div></div>'
+    +'</div><div class="msg" role="status"></div></div>'
     +'<div><div class="dh">alert schedule</div><div class="sched">'+schedule(d)+'</div></div>'
     +'<div><div class="dh">auth history</div><div class="hist">'
     +'<div><span>loading…</span></div></div></div></div></td>';
    tr.after(el); tr.classList.add('open');
 
    const msg=(t,c)=>{const m=el.querySelector('.msg');m.textContent=t;
-     m.className='msg '+(c||'');if(c==='good')setTimeout(()=>{if(m.textContent===t)m.textContent='';},4000);};
+     m.className='msg '+(c||'');if(t)m.scrollIntoView({block:'nearest'});if(c==='good')setTimeout(()=>{if(m.textContent===t)m.textContent='';},4000);};
    const refresh=row=>{tr.dataset.row=JSON.stringify(row);paint(tr,row);
      el.querySelector('.sched').innerHTML=schedule(row);};
+   // For changes that add or remove a control. The new drawer gets the message
+   // (this one is gone, so it used to be written where nobody could see it) and
+   // focus goes back to the same button, or to the row if that button is gone.
+   const redraw=(row,sel,t,c)=>{refresh(row);el.remove();tr.classList.remove('open');
+     const say=drawer(tr);(tr.nextElementSibling.querySelector(sel)||tr).focus();
+     if(t)say(t,c);};
 
    fetch('/api/history/'+d.id).then(r=>r.json()).then(rows=>{
      el.querySelector('.hist').innerHTML=rows.length?rows.map(e=>
-       '<div><span>'+e.date+'</span><span style="opacity:.6">'+e.time+'</span>'
+       '<div><span>'+e.date+'</span><span>'+e.time+'</span>'
        +'<em class="'+(e.source==='manual'?'hand':'')+'">'
        +(e.source==='manual'?'by hand':(e.source||'unknown'))+'</em></div>').join('')
        : '<div><span>No auth event has ever been recorded.</span></div>';
@@ -4827,9 +4993,8 @@ __SHEET__
 
    el.querySelector('.imm').addEventListener('click',function(){
      const next=!JSON.parse(tr.dataset.row).immune;
-     post('/api/limit/'+d.id,{immune:next}).then(r=>{refresh(r);
-       el.remove();tr.classList.remove('open');drawer(tr);
-       msg(next?'immune, it will never alert':'immunity cleared','good');})
+     post('/api/limit/'+d.id,{immune:next}).then(r=>redraw(r,'.imm',
+       next?'immune, it will never alert':'immunity cleared','good'))
       .catch(e=>msg(e.message,'bad'));});
 
    const rsn=el.querySelector('.rsn');
@@ -4844,8 +5009,8 @@ __SHEET__
    el.querySelector('.dsc').addEventListener('click',function(){
      if(this.disabled)return;
      const next=!JSON.parse(tr.dataset.row).discreet;
-     post('/api/limit/'+d.id,{discreet:next}).then(r=>{refresh(r);
-       el.remove();tr.classList.remove('open');drawer(tr);})
+     post('/api/limit/'+d.id,{discreet:next}).then(r=>redraw(r,'.dsc',
+       next?'discreet, shown as '+(r.shown_as||''):'discreet is off','good'))
       .catch(e=>msg(e.message,'bad'));});
    const als=el.querySelector('.als');
    if(als){let last=als.value;
@@ -4858,12 +5023,15 @@ __SHEET__
 
    const snz=el.querySelector('.snz');
    if(snz){let last=snz.value;
+     const t0=new Date();snz.min=t0.getFullYear()+'-'+String(t0.getMonth()+1).padStart(2,'0')
+       +'-'+String(t0.getDate()).padStart(2,'0');
      const save=()=>{if(snz.value===last)return;
        post('/api/limit/'+d.id,{snooze_until:snz.value}).then(r=>{last=r.snooze_until||'';
          refresh(r);paint(tr,r);
          msg(r.snooze_until?('snoozed until '+r.snooze_until+', no alerts until then')
                            :'snooze cleared','good');
-       }).catch(e=>{msg(e.message,'bad');snz.value=last;});};
+       }).catch(e=>{msg(e.message,'bad');snz.value=last;
+         el.querySelector('.snzclr').style.display=last?'':'none';});};
      snz.addEventListener('change',()=>{save();
        const c=el.querySelector('.snzclr');
        if(c)c.style.display=snz.value?'':'none';});
@@ -4894,6 +5062,7 @@ __SHEET__
           // the domain too. Asked rather than assumed, since a mistyped
           // domain gets the same refusal.
           if(!/but this tracker is/.test(e.message))return;
+          urlIn.value=to;   // it is what the button is about to use
           const b=document.createElement('button');b.className='lk mvsite';
           b.textContent='Site moved';
           b.title='Change the link and the domain together. History is kept.';
@@ -4903,7 +5072,8 @@ __SHEET__
               // The banner is server-rendered, so only a reload can show it.
               setTimeout(()=>location.reload(),1800);})
              .catch(x=>msg(x.message,'bad'));});
-          el.querySelector('.msg').append(' ',b);});};
+          el.querySelector('.msg').append(' ',b);
+          b.scrollIntoView({block:'nearest'});});};
      urlIn.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();urlIn.blur();}});
      urlIn.addEventListener('blur',save);}
 
@@ -4956,22 +5126,31 @@ __SHEET__
          seenBtn.textContent='seen';msg('');},4000);return;}
      clearTimeout(t);armed=false;seenBtn.classList.remove('arm');seenBtn.textContent='seen';
      post('/api/mark/'+d.id).then(()=>fetch('/api/status').then(r=>r.json())).then(rows=>{
-       const row=rows.find(x=>x.id===d.id);refresh(row);
-       el.remove();tr.classList.remove('open');drawer(tr);}).catch(e=>msg(e.message,'bad'));});
+       redraw(rows.find(x=>x.id===d.id),'.seen','login recorded by hand','good');}).catch(e=>msg(e.message,'bad'));});
 
    const muteBtn=el.querySelector('.mute');
    if(muteBtn)muteBtn.addEventListener('click',()=>{
      const on=!d.muted;
-     post('/api/mute/'+d.id,{mute:on}).then(r=>{refresh(r);paint(tr,r);
-       el.remove();tr.classList.remove('open');drawer(tr);
-       msg(on?'muted. No alerts until its state changes'
-             :'unmuted. It alerts again from the next daily check','good');})
+     post('/api/mute/'+d.id,{mute:on}).then(r=>redraw(r,'.mute',
+       on?'muted. No alerts until its state changes'
+         :'unmuted. It alerts again from the next daily check','good'))
       .catch(e=>msg(e.message,'bad'));});
 
-   el.querySelector('.undo').addEventListener('click',()=>{
+   // Two-step like Seen. It deletes the newest login, observed ones included,
+   // and an observed login cannot be put back as one.
+   const undo=el.querySelector('.undo');let uarm=null;
+   undo.addEventListener('click',()=>{
+     const cur=JSON.parse(tr.dataset.row);
+     if(cur.days_since===null){msg('no login to undo','bad');return;}
+     if(!uarm){undo.classList.add('arm');undo.textContent='confirm?';
+       msg('removes the last login, recorded '+ago(cur.days_since)
+         +(cur.auth_source==='manual'?' by hand':' by the userscript'),'warn');
+       uarm=setTimeout(()=>{uarm=null;undo.classList.remove('arm');
+         undo.textContent='Undo';msg('');},4000);return;}
+     clearTimeout(uarm);uarm=null;undo.classList.remove('arm');undo.textContent='Undo';
      post('/api/unmark/'+d.id).then(res=>{
-       if(!res.removed){msg('no auth event to undo','bad');return;}
-       refresh(res.row);el.remove();tr.classList.remove('open');drawer(tr);
+       if(!res.removed){msg('no login to undo','bad');return;}
+       redraw(res.row,'.undo','last login removed','good');
      }).catch(e=>msg(e.message,'bad'));});
 
    // Two-click confirm rather than a browser dialog: this edits trackers.yml,
@@ -4990,6 +5169,7 @@ __SHEET__
        if(!r.ok)throw new Error(j.detail||('failed ('+r.status+')'));
        location.reload();
      }).catch(e=>msg(e.message,'bad'));});
+   return msg;
  }
 
  // ---- tab title --------------------------------------------------------
@@ -5074,8 +5254,9 @@ __SHEET__
    th.addEventListener('click',()=>{
      const k=th.dataset.k,num=th.dataset.t==='n';
      const dir=th.dataset.dir==='asc'?'desc':'asc';
-     document.querySelectorAll('th[data-k]').forEach(o=>o.removeAttribute('data-dir'));
-     th.dataset.dir=dir;
+     document.querySelectorAll('th[data-k]').forEach(o=>{
+       o.removeAttribute('data-dir');o.removeAttribute('aria-sort');});
+     th.dataset.dir=dir;th.setAttribute('aria-sort',dir==='asc'?'ascending':'descending');
      tb.querySelectorAll('tr.drawer').forEach(x=>{
        x.previousElementSibling.classList.remove('open');x.remove();});
      [...tb.querySelectorAll('tr.row')].sort((a,b)=>{
@@ -5183,7 +5364,13 @@ __SHEET__
  const sheet=document.getElementById('sheet');
  const ame=document.getElementById('ame');
  const amm=document.getElementById('amm'),amc=document.getElementById('amc');
- const openSheet=to=>{sheet.classList.add('on');
+ // While a dialog is up the page behind it is inert, so Tab cannot wander off
+ // into rows you cannot see, and closing hands focus back to what opened it.
+ const wrapEl=document.querySelector('.wrap');let opener=null;
+ const holdPage=()=>{if(!wrapEl.inert)opener=document.activeElement;wrapEl.inert=true;};
+ const freePage=()=>{wrapEl.inert=false;if(opener&&opener.isConnected)opener.focus();opener=null;};
+ document.querySelectorAll('.e').forEach(x=>x.setAttribute('role','status'));
+ const openSheet=to=>{holdPage();sheet.classList.add('on');
    const nb=to&&sheet.querySelector('nav button[data-s="'+to+'"]'); if(nb)nb.click();
    const f=sheet.querySelector('section.on input,section.on select'); if(f)f.focus();};
  // The panel is rendered ONCE, server-side. Closing it only hid it, so an
@@ -5222,7 +5409,7 @@ __SHEET__
  // abandoned edit stays on screen looking saved. Same class of bug as the
  // panel keeping abandoned text in the DOM.
  const closeSheet=()=>{sheet.classList.remove('on');resetFields(sheet);
-   if(setTheme)paintTheme(setTheme.value);};
+   if(setTheme)paintTheme(setTheme.value);freePage();};
  document.getElementById('gear').addEventListener('click',()=>openSheet());
  document.getElementById('sx').addEventListener('click',closeSheet);
  sheet.addEventListener('click',e=>{if(e.target===sheet)closeSheet();});
@@ -5255,16 +5442,18 @@ __SHEET__
  tmi.addEventListener('input',()=>{tmi.dataset.dirty=tmi.value?'1':'';});
  tmn.addEventListener('input',()=>{
    if(tmi.dataset.dirty!=='1')tmi.value=slug(tmn.value);});
- const closeTrk=()=>{tm.classList.remove('on');resetFields(tm);tmi.dataset.dirty='';};
+ const closeTrk=()=>{tm.classList.remove('on');resetFields(tm);tmi.dataset.dirty='';freePage();};
  document.getElementById('addtrk').addEventListener('click',()=>{
-   tme.textContent='';tmi.dataset.dirty='';tm.classList.add('on');tmn.focus();});
+   tme.textContent='';tmi.dataset.dirty='';holdPage();tm.classList.add('on');tmn.focus();});
  document.getElementById('tmcancel').addEventListener('click',closeTrk);
  // The two ways to add a tracker sat in different places with nothing linking
  // them: this dialog, and Import inside Settings. Offer the other from here.
  document.getElementById('tmimp').addEventListener('click',()=>{
    closeTrk(); openSheet('import');});
  tm.addEventListener('click',e=>{if(e.target===tm)closeTrk();});
- document.addEventListener('keydown',e=>{if(e.key==='Escape')closeTrk();});
+ document.addEventListener('keydown',e=>{if(e.key!=='Escape')return;
+   if(sheet.classList.contains('on'))closeSheet();
+   else if(tm.classList.contains('on'))closeTrk();});
  document.getElementById('tmsave').addEventListener('click',async()=>{
    tme.textContent='';
    const r=await fetch('/api/tracker',{method:'POST',
@@ -5514,12 +5703,21 @@ __SHEET__
    apieye.title=apieye.ariaLabel=show?'hide the key':'show the key';
  });
 
+ // The clipboard API needs a secure context; plenty of these run on plain http
+ // over a LAN or tailnet, so fall back rather than failing silently. Always
+ // through a textarea: a browser will not copy out of a type=password field,
+ // so selecting the API key itself said "Copied" and copied nothing.
+ const copyText=(v,done)=>{
+   if(navigator.clipboard&&window.isSecureContext){
+     navigator.clipboard.writeText(v).then(done,()=>{});return;}
+   const t=document.createElement('textarea');t.value=v;document.body.appendChild(t);
+   t.select();try{if(document.execCommand('copy'))done();}finally{t.remove();}};
+
  const apicopy=document.getElementById('apicopy'), apinew=document.getElementById('apinew');
  if(apicopy)apicopy.addEventListener('click',()=>{
    const done=()=>{const o=apicopy.textContent;
      apicopy.textContent='Copied';setTimeout(()=>apicopy.textContent=o,1600);};
-   if(navigator.clipboard)navigator.clipboard.writeText(apik.value).then(done,()=>{});
-   else{apik.select();document.execCommand('copy');done();}});
+   copyText(apik.value,done);});
  if(apinew)apinew.addEventListener('click',async()=>{
    // Two-step. Regenerating silently breaks every widget already using it, and
    // there is no undo: the old value is gone the moment the server writes.
@@ -5546,11 +5744,7 @@ __SHEET__
  if(cpjs)cpjs.addEventListener('click',()=>{
    const u=cpjs.dataset.u, done=()=>{const o=cpjs.textContent;
      cpjs.textContent='Copied';setTimeout(()=>cpjs.textContent=o,1600);};
-   // clipboard API needs a secure context; plenty of these run on plain http
-   // over a LAN or tailnet, so fall back rather than failing silently.
-   if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(u).then(done);}
-   else{const t=document.createElement('textarea');t.value=u;document.body.appendChild(t);
-     t.select();try{document.execCommand('copy');done();}finally{t.remove();}}
+   copyText(u,done);
  });
 
  document.getElementById('amsave').addEventListener('click',async()=>{
@@ -5607,6 +5801,10 @@ def _row(label: str, hint: str, control: str) -> str:
     column on the right. Every control shares that column — letting each size
     itself is what staggered them down the panel."""
     sub = f"<span>{hint}</span>" if hint else ""
+    # The visible label is a <b>, which names nothing for a screen reader.
+    if label:
+        control = re.sub(r'(<(?:select|input) id="\w+")(?! aria-label)',
+                         rf'\1 aria-label="{esc(label)}"', control, count=1)
     return (f'<div class="row"><div class="lbl"><b>{label}</b>{sub}</div>'
             f'<div class="ctl2">{control}</div></div>')
 
@@ -5868,9 +6066,9 @@ def settings_sheet(method: str, n_trk: int, n_hosts: int, js_url: str,
     opt = lambda v, t: f'<option value="{v}"{" selected" if src == v else ""}>{t}</option>'
     imp = (
         '<div class="stack">'
-        f'<select id="ims">{opt("prowlarr", "Prowlarr")}{opt("jackett", "Jackett")}</select>'
-        f'<input id="imu" placeholder="http://prowlarr.local:9696" value="{esc(iurl)}">'
-        f'<input id="imk" type="password" autocomplete="off" placeholder="'
+        f'<select id="ims" aria-label="Import from">{opt("prowlarr", "Prowlarr")}{opt("jackett", "Jackett")}</select>'
+        f'<input id="imu" aria-label="Prowlarr or Jackett address" placeholder="http://prowlarr.local:9696" value="{esc(iurl)}">'
+        f'<input id="imk" aria-label="API key" type="password" autocomplete="off" placeholder="'
         f'{"saved &mdash; leave blank to reuse" if saved_key else "API key"}">'
         '</div>'
         # Two boxes, not one per site. The decision is which KIND of account to
@@ -5947,9 +6145,9 @@ def settings_sheet(method: str, n_trk: int, n_hosts: int, js_url: str,
            'label. It is checked with Apprise before it is saved.'
            '</span></div>'
            '<div class="ndform">'
-           '<input id="ndurl" class="f2" placeholder="scheme://..." '
+           '<input id="ndurl" aria-label="Apprise URL" class="f2" placeholder="scheme://..." '
            'autocomplete="off" spellcheck="false">'
-           '<input id="ndname" class="f1" placeholder="name (optional)" '
+           '<input id="ndname" aria-label="Destination name" class="f1" placeholder="name (optional)" '
            'autocomplete="off">'
            '<button class="lk pri" id="ndadd">Add</button></div></div>')
         + '<p class="e" id="nde"></p>'
@@ -6029,7 +6227,7 @@ def settings_sheet(method: str, n_trk: int, n_hosts: int, js_url: str,
         f'<section{" class=\"on\"" if i == 0 else ""} id="s-{k}"><h4>{t}</h4>'
         f'{f"<p class=\"sub\">{sub}</p>" if sub else ""}{body}</section>'
         for i, (k, t, sub, body) in enumerate(sections))
-    return (f'<div class="sheet" id="sheet"><div class="win">'
+    return (f'<div class="sheet" id="sheet"><div class="win" role="dialog" aria-modal="true" aria-label="Settings">'
             f'<button class="xclose" id="sx" aria-label="close">&times;</button>'
             f'<nav>{nav}</nav><div class="pane">{panes}</div></div></div>')
 
@@ -6076,8 +6274,8 @@ async def index(request: Request):
     legend = (f'<div class="tot" data-f="" role="button" tabindex="0" '
               f'title="Show all trackers"><b>{len(rows)}</b><span>trackers</span></div>'
               + "".join(
-                  (f'<div class="zero" style="--c:var(--{s})">' if not counts.get(s) else
-                   f'<div data-f="{s}" role="button" tabindex="0" aria-pressed="false" '
+                  (f'<div class="zero" data-s="{s}" style="--c:var(--{s})">' if not counts.get(s) else
+                   f'<div data-f="{s}" data-s="{s}" role="button" tabindex="0" aria-pressed="false" '
                    f'title="Show only {STATE_LABEL.get(s, s)}" style="--c:var(--{s})">')
                   + f'<b>{counts.get(s, 0)}</b>'
                   f'<span>{STATE_LABEL.get(s, s)}</span></div>'
@@ -6087,7 +6285,7 @@ async def index(request: Request):
     body = []
     for r, p in zip(rows, payloads):
         s = r["state"]
-        big = ", " if (r["immune"] or r["days_left"] is None) else str(abs(r["days_left"]))
+        big = "\u2014" if (r["immune"] or r["days_left"] is None) else str(abs(r["days_left"]))
         # The unit is not decoration: "4" under a red dot is ambiguous until it
         # says whether those are days remaining or days already overdue.
         unit = LABELS[s]
@@ -6168,7 +6366,7 @@ async def index(request: Request):
             f'data-left="{"" if r["days_left"] is None else r["days_left"]}" '
             f'data-lim="{r["inactivity_days"]}" '
             f'data-el="{_pct(r):.2f}" '
-            f"data-row='{json.dumps(p).replace(chr(39), '&#39;')}' "
+            f"data-row='{esc(json.dumps(p))}' "
             f'style="--c:var(--{s})">'
             f'<td class="s"></td>'
             f'<td class="nm">{name}{hand}{note}{veto}{blind}{muted}'
