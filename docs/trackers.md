@@ -106,6 +106,13 @@ differs from the one you want the row to link to:
     host: animebytes.tv
 ```
 
+**When a tracker moves to a new domain**, type the new address into **Link** in
+its drawer and press Enter. Idlarr says the address is on a different site and
+offers **Site moved**, which changes `url` and `host` together. The id, login
+history and countdown stay. Then update the userscript from the banner at the
+top of the page: until you do, it doesn't run on the new domain and visits
+there aren't recorded.
+
 There is no second file to keep in sync any more. The `@match` lines and the
 `SITES` array are generated from these entries, so an id can no longer drift
 between the two and produce a silent `404 unknown tracker`.

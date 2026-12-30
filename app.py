@@ -305,7 +305,8 @@ def save_tracker_fields(tracker_id: str, inactivity_days: int | None = None,
                         url: str | None = None,
                         auth_sel: str | None = None,
                         discreet: bool | None = None,
-                        alias: str | None = None) -> None:
+                        alias: str | None = None,
+                        host: str | None = None) -> None:
     """Rewrite one tracker's inactivity_days / verified in trackers.yml.
 
     A surgical line edit, NOT a yaml.safe_dump round-trip. The comments in
@@ -321,7 +322,7 @@ def save_tracker_fields(tracker_id: str, inactivity_days: int | None = None,
     # byte: the caller could not tell a saved edit from a discarded one.
     if all(v is None for v in (inactivity_days, verified, immune, immune_reason,
                                notes, snooze_until, alert_at_pct, url, auth_sel,
-                               discreet, alias)):
+                               discreet, alias, host)):
         return
 
     with _write_lock:
@@ -360,6 +361,8 @@ def save_tracker_fields(tracker_id: str, inactivity_days: int | None = None,
             upsert("snooze_until", json.dumps(str(snooze_until)))
         if url is not None:
             upsert("url", json.dumps(str(url)))
+        if host is not None:
+            upsert("host", json.dumps(str(host)))
         if auth_sel is not None:
             # An empty string is how one is CLEARED, and it is written rather
             # than the line being deleted: every reader already treats a blank
@@ -410,6 +413,8 @@ def save_tracker_fields(tracker_id: str, inactivity_days: int | None = None,
             raise ValueError("refusing write: discreet did not take")
         if alias is not None and str(entry.get("alias") or "") != str(alias):
             raise ValueError("refusing write: alias did not take")
+        if host is not None and str(entry.get("host") or "") != str(host):
+            raise ValueError("refusing write: host did not take")
 
         tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
         tmp.write_text(candidate)
@@ -2353,14 +2358,14 @@ async def set_limit(tracker_id: str, payload: dict = Body(...)):
             # field: it drives the userscript's @match and the import dedupe, and
             # nothing here touches it. Letting the url point somewhere else would
             # leave the row linking to a domain the script does not cover, which
-            # reads as broken detection. Changing site is a config edit, or a
-            # remove and re-add, on purpose.
+            # reads as broken detection. Changing site is /api/move, which
+            # changes both; the page offers it when it sees this refusal.
             entry = next(t for t in load_config()["trackers"] if t["id"] == tracker_id)
             want = host_from_url(url)
             if entry.get("host") and want and not same_site(want, entry["host"]):
                 raise HTTPException(
                     400, f"that URL is on {want}, but this tracker is "
-                         f"{entry['host']}. Change the path, not the site.")
+                         f"{entry['host']}.")
 
     auth_sel = payload.get("auth_sel")
     if auth_sel is not None:
@@ -2393,6 +2398,46 @@ async def set_limit(tracker_id: str, payload: dict = Body(...)):
         # Set or cleared by hand: either way the record was about the OLD
         # selector, and the next visit will ask again if it still cannot tell.
         clear_blind(tracker_id)
+
+    row = next(r for r in statuses() if r["id"] == tracker_id)
+    return clean(row)
+
+
+@app.post("/api/move/{tracker_id}", dependencies=[Depends(require_ui)])
+async def move_site(tracker_id: str, payload: dict = Body(...)):
+    """The tracker moved to a new domain: change `url` and `host` together.
+
+    Separate from /api/limit because the two must never change apart. `host`
+    drives the userscript's @match, so a new url on the old host is a row whose
+    script never runs. The id stays, and with it the whole login history, so
+    the countdown carries on. The browser still has to pick up the regenerated
+    script before a visit to the new domain is seen; the changed config hash is
+    what makes the page's update banner appear.
+    """
+    trackers = load_config()["trackers"]
+    entry = next((t for t in trackers if t["id"] == tracker_id), None)
+    if entry is None:
+        raise HTTPException(404, "unknown tracker")
+    url = str(payload.get("url", "")).strip()[:300]
+    if not re.match(r"^https?://", url, re.I):
+        raise HTTPException(400, "url must start with http:// or https://")
+    url, host = browsable(url, host_from_url(url))
+    # Strict, because this lands in a line of the generated script's header.
+    if not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", host):
+        raise HTTPException(400, "that URL has no usable domain in it")
+    # Two rows on one site split one account's history between them.
+    clash = next((t for t in trackers if t["id"] != tracker_id
+                  and same_site(host, t.get("host", ""))), None)
+    if clash:
+        raise HTTPException(409, f"{host} is already tracked as {clash['name']}")
+
+    try:
+        save_tracker_fields(tracker_id, url=url, host=host)
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(500, f"config write refused: {exc}")
+    # Both name a page on the domain that is gone.
+    del_state(f"veto_{tracker_id}")
+    clear_blind(tracker_id)
 
     row = next(r for r in statuses() if r["id"] == tracker_id)
     return clean(row)
@@ -4844,7 +4889,21 @@ __SHEET__
          // whose href this changes. Repaint or the row keeps sending you to the
          // page you just moved away from.
          refresh(r);paint(tr,r);msg('link saved','good');})
-        .catch(e=>{msg(e.message,'bad');urlIn.value=last;});};
+        .catch(e=>{const to=urlIn.value;msg(e.message,'bad');urlIn.value=last;
+          // Refused for being on another site: offer the move, which changes
+          // the domain too. Asked rather than assumed, since a mistyped
+          // domain gets the same refusal.
+          if(!/but this tracker is/.test(e.message))return;
+          const b=document.createElement('button');b.className='lk mvsite';
+          b.textContent='Site moved';
+          b.title='Change the link and the domain together. History is kept.';
+          b.addEventListener('click',()=>{b.disabled=true;
+            post('/api/move/'+d.id,{url:to}).then(()=>{
+              msg('moved. Now update the userscript from the banner at the top','good');
+              // The banner is server-rendered, so only a reload can show it.
+              setTimeout(()=>location.reload(),1800);})
+             .catch(x=>msg(x.message,'bad'));});
+          el.querySelector('.msg').append(' ',b);});};
      urlIn.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();urlIn.blur();}});
      urlIn.addEventListener('blur',save);}
 
